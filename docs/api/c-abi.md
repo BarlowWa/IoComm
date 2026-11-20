@@ -15,7 +15,7 @@
 | **不透明整数句柄** | 所有对象（Runtime / 端点 / 连接 / 订阅 / 快照 / 监控者，共六类）都是 `uint64_t`，共用同一张句柄表；**Runtime 是表的主人，不占 `max_handles`**（名额只计五类对象句柄，见 §6.0）。**C ABI 中不出现任何 `void*` 型对象** |
 | **定宽整数** | `int32_t` / `uint64_t`；**禁止** `long` / `size_t` / `bool` 上 ABI |
 | **枚举只提供符号名** | C 枚举的底层宽度是**实现定义**的（MSVC/GCC 默认 4 字节，`-fshort-enums` 下可变），不能上 ABI。**公开结构体字段与函数出参/入参一律用定宽整数承载枚举值**（`uint8_t` / `uint32_t` / `int32_t`），枚举类型本身只用于定义常量名。0 一律保留为「默认 / 保持当前值」（见 §5.0、§6.1） |
-| **版本协商** | 结构体首字段 `size` + 版本号；只允许尾部追加 |
+| **版本协商** | 结构体首字段 `size` + 版本号；**输入**结构体只允许尾部追加；**输出**结构体布局冻结（§2 末注、§10） |
 | **无 panic 穿越** | 所有入口 `catch_unwind`，转成错误码 |
 | **谁分配谁释放** | 跨边界一律走库提供的 release 函数或 allocator 回调 |
 | **显式长度** | 字符串与二进制都是 `(ptr, len)`，不依赖 NUL |
@@ -75,6 +75,23 @@ typedef struct iocomm_abi_header {
 
 > **首字段规则的例外**：`iocomm_error` 与 `iocomm_message` 是**库写、调用方读**的输出结构体，用裸 `uint32_t size` 开头即可。
 > **调用方无需预置 `size`**——库无条件写完整结构体（见 §3.1）。该例外**仅限输出方向**；输入结构体必须用 `iocomm_abi_header`。
+>
+> **输出结构体一律冻结（2026-11-20 裁决，N-66 / B1·B2）**：**库写、调用方读**方向的结构体，
+> 无论由调用方分配缓冲区（`iocomm_message` / `iocomm_peer_status` / `iocomm_stats` /
+> `iocomm_monitor_stats` / `iocomm_mon_record` / `iocomm_node_info` / `iocomm_endpoint_info`）
+> 还是仅在回调期间可见（`iocomm_peer_info` / `iocomm_discovery_event` / `iocomm_audit_record`），
+> **首次发布后布局不得变化**——不追加、不重排、不删除字段，也不改变字段宽度。
+> **唯一例外 `iocomm_error`**：它的 `message[256]` 固定，C 语义上不可能增长，且 `n_err` 等调用点按 `{0}` 零初始化后再传入
+> （§3.1 规定库无条件写完整结构体）；把它列入静态冻结清单会与该既有用法冲突，故豁免（AC-127③）。
+> **为什么**：输出结构体的 `size` 是库**事后**写入的，调用方在分配缓冲区时无法把「我只有这么多字节」告诉库；
+> 若靠「尾部追加 + `abi_minor + 1`」扩展，新库会写越按旧头文件编译的宿主缓冲区——数组出参
+> （`iocomm_monitor_poll`、`snapshot_get` 的 `endpoints[]`）还会因两侧 `sizeof` 不同而逐条错位，且不崩溃。
+> 「由调用方分配缓冲区」的是上表 7 个；「仅在回调期间可见」的 3 个虽由库持有，也一并冻结——理由相同（旧宿主按旧布局读）。
+> **需要新数据时新增入口**：`iocomm_stats_snapshot_v2` / `iocomm_monitor_poll_v2` 等，配新的输出结构体；
+> 旧入口与旧结构体原样保留（可标记 deprecated，不得改布局）。发现侧新增字段同理走 `iocomm_node_info_v2`。
+> **`abi_minor` 的尾部追加只适用于输入结构体**（`iocomm_abi_header` 前缀保证旧库只读已知前缀）；见 §10 版本动作表。
+> **发布前窗口**：v1 尚未发布，输出结构体布局可在发布前一次性定型（含把 v1.1 能预见的字段一次加足），
+> 不升 `abi_minor`——口径与 §10 的「发布前一次性布局调整」各段相同；**首次发布后**按本条冻结。
 
 ---
 
@@ -144,8 +161,9 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
 > 那会给全库开一个先例，并迫使调用方同时检查返回值与 `err.code` 才能区分「真超时」与「路由在别处」。
 > **现口径**：该情形返回 **`ICOMM_ERR_INVALID_STATE`**（与 §6.4「先 subscribe 再 recv」同码，`err` 照常填充），见 §5.2 与矩阵 `iocomm_conn_recv` 行。
 
-> **`size` 字段在 `iocomm_error` 上不做协商**：它是库写、调用方读的输出结构体（§2 首字段规则的例外）。
-> 调用方**不必**预置 `size`；库无条件写完整结构体。
+> **`size` 字段在全部输出结构体上都不做协商**：它们都是库写、调用方读（§2 首字段规则的例外），
+> 且布局冻结（§2 末注）。调用方**不必**预置 `size`；库无条件写完整结构体。
+> 因为布局不增长，`size` 只是信息性字段——调用方不得据此推断「库版本更新 ⇒ 有更多字段可读」。
 
 ### 3.2 错误码集合的书写规则
 
@@ -238,7 +256,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
 | 方向 | 规则 |
 |---|---|
 | **调用方 → 库**（输入结构体） | `hdr.size < offsetof(末个必填字段)+sizeof` → `ICOMM_ERR_INVALID_ARGUMENT`；`hdr.size` 大于本端 `sizeof` 时**只读本端已知的前缀**，忽略尾部 |
-| **库 → 调用方**（输出结构体，裸 `size` 开头） | 库写入 `sizeof(本端结构体)`；调用方按此值判断可读字段 |
+| **库 → 调用方**（输出结构体，裸 `size` 开头） | 库写入 `sizeof(本端结构体)`——即**本版本冻结布局**的唯一尺寸；调用方按此值判断可读字段（它**不用于版本判断**，因为输出结构体布局冻结，见 §2 末注） |
 | `hdr.abi_major != ICOMM_ABI_MAJOR` | `ICOMM_ERR_NOT_SUPPORTED`（不做尽力兼容） |
 | `(hdr.features_required & ~支持的位) != 0` | `ICOMM_ERR_NOT_SUPPORTED`，`message` 列出缺失位的十六进制掩码 |
 
@@ -832,7 +850,7 @@ int32_t iocomm_endpoint_local_addr(iocomm_runtime_t rt, iocomm_endpoint_t ep,
  * 「什么都不做」与「保存句柄」都会导致回调返回后回收——库无法观测外部变量。
  * 同步 iocomm_conn_send 在回调内会返回 WOULD_DEADLOCK，需在别的线程调用。 */
 typedef struct iocomm_peer_info {
-    uint32_t size;                 /* 库填写实际 sizeof；调用方读取 */
+    uint32_t size;                 /* 库填写实际 sizeof；调用方读取。结构体**冻结**（§2 末注） */
     uint32_t reserved0;
     uint64_t peer_node_id;         /* tcp/unix/pipe：必有真实值（HELLO 后交付）；inproc：见 §5.2；仅竞态下为 0 = 未知 */
     iocomm_slice address;          /* 对端地址文本，回调期间有效 */
@@ -1414,7 +1432,7 @@ int32_t iocomm_endpoint_send(iocomm_runtime_t rt, iocomm_endpoint_t ep,
 
 ```c
 typedef struct iocomm_message {
-    uint32_t size;               /* 库填写实际 sizeof；调用方读取 */
+    uint32_t size;               /* 库填写实际 sizeof；调用方读取。结构体**冻结**（§2 末注，2026-11-20 N-66） */
     uint32_t reserved0;
 
     iocomm_slice payload;        /* 仅在回调期间 / 下一次 recv 前有效 */
@@ -1634,7 +1652,9 @@ typedef struct iocomm_discovery_config {
 #define ICOMM_DISCOVERY_CONFIG_INIT \
   { { sizeof(iocomm_discovery_config), ICOMM_ABI_MAJOR, ICOMM_ABI_MINOR, 0, 0, 0 } }
 
-/* 阶段二：节点上报的端点能力 */
+/* 阶段二：节点上报的端点能力
+ * **布局冻结**（§2 末注，2026-11-20）：首次发布后不得追加 / 重排字段。
+ * 数组步长 = `sizeof(iocomm_endpoint_info)`（不含 `size` 字段，见下注）。 */
 typedef struct iocomm_endpoint_info {
     const char* name;          /* 端点名，**静态存储期**，可长期缓存 */
     uint64_t    name_len;
@@ -1651,8 +1671,16 @@ typedef struct iocomm_node_info {
     uint64_t    name_len;          /* 均为 **静态存储期** */
     uint32_t endpoint_count;
     const iocomm_endpoint_info* endpoints;  /* 数组：快照路径有效至 `snapshot_release`；
-                                              * `discovery_event` 路径**仅本次回调**（见 `@lifetime`） */
+                                              * `discovery_event` 路径**仅本次回调**（见 `@lifetime`）。
+                                              * 数组元素由库持有（静态存储期），**不是**库写入调用方缓冲区；
+                                              * 步长 = `sizeof(iocomm_endpoint_info)` */
 } iocomm_node_info;
+/* `iocomm_node_info` **布局冻结**（§2 末注，2026-11-20）。两条路径的分配责任不同：
+ * - `discovery_event` 回调：`iocomm_node_info` 由**库持有**（仅本次回调可见，无 `size`，见下注）；
+ * - `iocomm_discovery_snapshot_get`：`iocomm_node_info` 由**调用方**分配并传入 `out`，
+ *   库按**本版本冻结布局**写入整个 `sizeof(iocomm_node_info)`——调用方必须以按同一头文件编译的尺寸分配。
+ *   两个「不带 `size`」的结构体因此只靠**冻结**保证安全；它们**永不增长**，需要新字段时新增 `iocomm_node_info_v2`
+ *   与 `snapshot_get_v2`（旧入口原样保留）。 */
 
 typedef enum iocomm_discovery_event_kind {
     ICOMM_DISCOVERY_JOINED  = 0,
@@ -1665,8 +1693,8 @@ typedef struct iocomm_discovery_event {
     uint32_t reserved0;
     iocomm_node_info node;
 } iocomm_discovery_event;
-/* 生命周期：**仅本次回调**；字节演进只做尾部追加，本结构体**不带 `size`**
- * （v1 不承诺跨版本二进制兼容，宿主用 `abi_version` 协商）。 */
+/* 生命周期：**仅本次回调**；布局**冻结**（§2 末注，2026-11-20）。本结构体**不带 `size`** 并非「可以靠协商演进」，
+ * 而是因为它只在回调期间可见、且布局永不增长；需要新字段时新增 `iocomm_discovery_event_v2` 与对应的回调注册入口。 */
 
 typedef void (*iocomm_discovery_fn)(void* user, const iocomm_discovery_event* ev);
 
@@ -1722,7 +1750,8 @@ typedef enum iocomm_condition_status {
 } iocomm_condition_status;
 
 struct iocomm_peer_status {
-    uint32_t size;                 /* 库写入 sizeof(iocomm_peer_status)；调用方无需预置（§3.1） */
+    uint32_t size;                 /* 库写入 sizeof(iocomm_peer_status)；调用方无需预置（§3.1）。
+                                    * 结构体**冻结**（§2 末注，2026-11-20 N-66） */
     uint32_t reserved0;
 
     uint64_t peer_node_id;
@@ -1872,7 +1901,9 @@ struct iocomm_stats {
 
 #define ICOMM_STATS_INIT { sizeof(iocomm_stats), 0 }
 
-/* 快照非原子一致：各值可能来自不同时刻。 */
+/* 快照非原子一致：各值可能来自不同时刻。
+ * 本结构体为**输出**结构体，布局**冻结**（§2 末注，2026-11-20 N-66）：发布后新增指标须走
+ * `iocomm_stats_snapshot_v2` + `iocomm_stats_v2`，不得在本结构体尾部追加。 */
 int32_t iocomm_stats_snapshot(iocomm_runtime_t rt, iocomm_stats* out,
                               iocomm_error* err);
 
@@ -2018,7 +2049,9 @@ typedef enum iocomm_drop_reason {
 
 ```c
 typedef struct iocomm_mon_record {
-    uint32_t size;              /* 库写入 = sizeof(iocomm_mon_record)；调用方无需预置（§3.1） */
+    uint32_t size;              /* 库写入 = sizeof(iocomm_mon_record)；调用方无需预置（§3.1）。
+                                 * **结构体冻结**（§2 末注，2026-11-20 N-66）——`monitor_poll` 是数组出参，
+                                 * 两侧 `sizeof` 一旦不同会逐条错位；新增字段须走 `iocomm_monitor_poll_v2` */
     uint16_t kind;              /* iocomm_mon_kind */
     uint16_t drop_reason;       /* iocomm_drop_reason；非 DROPPED 时为 0 */
 
@@ -2221,7 +2254,7 @@ int32_t iocomm_monitor_dump(iocomm_runtime_t rt, iocomm_monitor_t mon,
                             char** out, uint64_t* out_len, iocomm_error* err);
 
 typedef struct iocomm_monitor_stats {
-    uint32_t size;
+    uint32_t size;             /* 结构体**冻结**（§2 末注，2026-11-20 N-66）；新增指标须走 _v2 入口 */
     uint32_t reserved0;
     uint64_t emitted;            /* 成功写入环的记录数 */
     uint64_t lost;               /* 因环满丢失的记录数 */
@@ -2297,7 +2330,7 @@ typedef enum iocomm_ctrl_subtype {
 } iocomm_ctrl_subtype;
 
 struct iocomm_audit_record {
-    uint32_t size;
+    uint32_t size;               /* 结构体**冻结**（§2 末注，2026-11-20 N-66） */
     uint32_t kind;               /* iocomm_audit_kind */
     uint64_t seq;                /* runtime 内单调分配；并发回调的到达顺序可能与之不同，按 seq 排序与检漏 */
     uint64_t ts_wall_ns;
@@ -2361,7 +2394,9 @@ struct iocomm_audit_record {
 ```
 
 - 所有多字节整数按 `flags.bit0` 指定端序；读取方必须先解头再解记录。
-- 版本升级只允许**尾部追加**字段，读方按 `size` 判断。
+- 版本升级只允许**尾部追加**字段，读方按 `size` 判断——**仅适用于本 dump 文件格式自身**；
+  记录区步长 `sizeof(iocomm_mon_record)` 所依赖的结构体是**冻结的**（§2 末注），故 v1 的 `version = 1` 与记录布局同时冻结；
+  将来增字段 = `version + 1` + 新 `iocomm_mon_record_v2`，读取方按顶层 `version` 分派。
 - dump 是环的忠实快照；载荷只在捕获开启时存在，此时其长度随记录写入，字节进 payload 区。
 
 ### 9.8 明确不做
@@ -2401,8 +2436,9 @@ struct iocomm_audit_record {
 
 | 变更类型 | 版本动作 |
 |---|---|
-| 尾部追加字段 / 函数指针 | `minor + 1` |
-| 改变已有字段语义/布局、删除 | `major + 1`，入口名换 `_v2` |
+| **输入**结构体尾部追加字段 / 函数指针 | `minor + 1`（旧库按 `hdr.size` 只读已知前缀，安全） |
+| **输出**结构体的任何布局变化（追加 / 重排 / 删字段 / 改宽度） | **一律不允许**——新增 `_v2` 输出结构体与新入口，旧入口与旧结构体原样保留（§2 末注，2026-11-20 N-66 / B1·B2） |
+| 改变已有**输入**字段语义、删除输入字段 | `major + 1`，入口名换 `_v2` |
 | 新增能力但不改布局 | feature 位 |
 | 仅实现修复 | 都不动 |
 
@@ -2418,9 +2454,9 @@ struct iocomm_audit_record {
 
 > **发布前的同批调整（2026-11-04，同样不升 `abi_minor`）**：**N-12 套接字参数**——
 > `endpoint_config` 尾部追加 `tcp_nodelay`（`uint8_t`，0 = 默认**开**）/ `reserved9` / `listen_backlog`（`uint16_t`，0 = 默认 128）；
-> `tune_config` 尾部追加同名字段（0 = 保持）。二者均**只做尾部追加**，按本文件「尾部追加字段 → `minor + 1`」的
+> `tune_config` 尾部追加同名字段（0 = 保持）。二者均**只做尾部追加**，按本文件「输入结构体尾部追加 → `minor + 1`」的
 > **发布后**规则应升 minor；但这批改动与 2026-10-21 同属**发布前定型**（尚无可兼容宿主，见上式），故
-> **不升 `abi_minor`**，与既有 `send_options.queue_timeout_ms` 等保持同一口径。首次发布后任何此类追加一律升 minor。
+> **不升 `abi_minor`**，与既有 `send_options.queue_timeout_ms` 等保持同一口径。首次发布后任何此类**输入**结构体追加一律升 minor。
 > 同批仅改注释/文档、不动布局的：N-04（`node_id` / `state_dir` 语义）、N-05（`connect_node` 解析规则）、
 > N-06（重连语义）、N-07（心跳默认值）。
 
@@ -2430,7 +2466,9 @@ struct iocomm_audit_record {
 > （见 §8，N-55）；`diagnostic_dump` 的 JSON 追加同名字节键（JSON 键追加不影响读取方，见 §8 注释）。
 > 同时改**取值约束**（不动布局）：`max_message_size` 上限 **64 MiB → 1 GiB**；队列字节上限停止由
 > `min(queue_max × max_message_size, 64 MiB)` 推导，改为上面两个独立字段。理由与 2026-10-21 / 11-04 同批相同：
-> 尚无兼容宿主。**首次发布后**，本批中四处「结构体尾部追加」（`runtime_config` / `tune_config` / `endpoint_config` / `iocomm_stats`）一律按上表升 `minor`；而两个上限常数
+> 尚无兼容宿主。**首次发布后**，本批中三处**输入**结构体尾部追加（`runtime_config` / `tune_config` / `endpoint_config`）一律按上表升 `minor`；
+> 而 `iocomm_stats` 是**输出**结构体，按 §2 末注**冻结**——本次追加的 `send_queue_bytes` / `recv_queue_bytes` 已进入 v1 冻结布局，
+> 发布后若要再加指标须新增 `iocomm_stats_v2` + `iocomm_stats_snapshot_v2`（2026-11-20，N-66）；而两个上限常数
 > （1 GiB / 64 MiB 默认值）属**取值变更**，不构成 ABI 破坏，但会改变既有部署的行为——故与端口迁移（D-4）同口径，
 > 在发布后需写入变更说明。
 
@@ -2449,7 +2487,9 @@ struct iocomm_audit_record {
 > dump 或日志在外部留存 / 下游有 fork 或生成的绑定 / 枚举值进入网络线格式 /
 > 正式承诺 ABI 稳定（**与版本号是否 1.0 无关**）。
 
-> **第 4 步的关键修正**：只有当**老宿主读到的新对端结构体**在 `hdr->size` 范围内时才是安全的——由第 6 步统一保证。因此 `minor` 只用于**诊断与能力位**，不用于拒绝。旧版此处的「`abi_minor >` 即拒绝」与「尾部追加只升 minor」直接矛盾，已修正。
+> **第 4 步的关键修正**：只有当**老宿主读到的新对端结构体**在 `hdr->size` 范围内时才是安全的——由第 6 步统一保证。因此 `minor` 只用于**诊断与能力位**，不用于拒绝。旧版此处的「`abi_minor >` 即拒绝」与「输入结构体尾部追加只升 minor」直接矛盾，已修正。
+>
+> **输出结构体不走第 6 步**（2026-11-20，N-66）：上文的命题只覆盖**输入**结构体。输出结构体的 `size` 是库事后写的，宿主分配缓冲区时无从校验，故按 §2 末注**冻结布局**、靠新入口演进——不存在「minor 追加输出字段」这条路。
 
 ---
 
@@ -2461,7 +2501,7 @@ struct iocomm_audit_record {
 | 2 | 跨边界传异常 | UB |
 | 3 | 用 `long` / `size_t` 上 ABI | LLP64/LP64 差异 |
 | 4 | 用裸指针作句柄 | 无法检测悬垂 |
-| 5 | 结构体不加 `size` 字段 | 无法向前/向后兼容 |
+| 5 | 结构体不加 `size` 字段（**输入**结构体）；或给**输出**结构体加字段却依赖运行期 `size` 协商 | 前者无法校验旧宿主；后者库在宿主分配好缓冲区之后才写 `size`，越界已发生（输出结构体须冻结，§2 末注） |
 | 6 | 跨模块 thread-local 存错误 | 每个模块一份 TLS |
 | 7 | 回调抛异常 | 杀掉宿主 |
 | 8 | 回调内同步调库 API | 死锁 |
@@ -2475,6 +2515,7 @@ struct iocomm_audit_record {
 | 16 | 监控者满时反压生产者 | 违反 M1；监控故障拖垮业务 |
 | 17 | 用枚举类型声明 ABI 结构体字段 / 函数出参 | 枚举宽度实现定义（`-fshort-enums` 下变窄），`hdr.size` 校验仍通过但字段错位；改用 `uint8_t` / `uint32_t` / `int32_t` 承载 |
 | 18 | 把「入队成功」当作 `on_done(OK)` 的完成点 | 排队超时（`DROPPED(TIMEOUT)`）将永远不可达；同步与异步对「成功」的含义也会分叉（见 §6.2） |
+| 19 | 给**输出**结构体尾部追加字段并只升 `minor` | 新库写越按旧头文件编译的宿主缓冲区；数组出参还会逐条错位且不崩溃（§2 末注、§10 N-66） |
 
 ```c
 #ifdef __cplusplus
