@@ -1928,8 +1928,9 @@ int32_t iocomm_stats_snapshot(iocomm_runtime_t rt, iocomm_stats* out,
  *   `conn_count` / `conn_get` 仅限 loop 线程（§3.3、§7），owned 模式下应用线程不可调用；
  *   需要从任意线程取「当前全部连接」时，**用本 dump**（`@errors` 见 §3.2.1，线程属性见 §3.2.1）。
  *   逐连接的更细信息（`peer_status` 全部字段）可再对每个 `conn` 调 `iocomm_conn_status`。
- * 不提供 `conn_snapshot_*` 系列的快照句柄 API：业界同族库（libuv / Asio / libevent / ZeroMQ /
- *   NNG / DDS / iceoryx / ROS 2）均未提供「从任意线程同步枚举连接」的专用入口，而是「事件流 + 值快照」；
+ * 不提供 `conn_snapshot_*` 系列的快照句柄 API：业界同族库（libuv / Asio / ZeroMQ /
+ *   NNG / DDS / iceoryx / ROS 2）均未提供「从任意线程同步枚举**连接**」的专用入口，而是「事件流 + 值快照」
+ *   （libevent 有 `event_base_foreach_event` 可持锁枚举 **event**，非连接，不构成本项先例；2026-11-23 订正）；
  *   本库已两者兼备（monitor 事件流 / 本 dump），故不新增导出函数。取舍理由见 `open-questions.md` §9.4 N-46。
  *
  * **字段口径**：

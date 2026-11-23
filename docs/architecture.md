@@ -488,7 +488,7 @@ Message {
 
 | 阶段 | 怎么找对端的单播端口 | 依据 |
 |---|---|---|
-| **稳态** | 读对端 `BEACON` 上报的**实际源端口** | 线格式 §8.1 |
+| **稳态** | 读对端 `BEACON` 的**来源端口**（`BEACON` 只从单播 socket 发出，故 = 对端单播端口） | 线格式 §8 规则 8（N-67） |
 | **bootstrap** | 向 `host:23101..23200` **逐端口发 `CAP_Q`**（100 个 16 B 包），收到 `CAP_A` 后记录源端口并转入稳态 | 线格式 §8.1 的 7 条规则 |
 | **重扫** | seed 派生的节点全过期后，按租约周期再来一轮 | 同上 |
 
@@ -496,6 +496,9 @@ Message {
 > 而 seed 是静态字符串——静态值无法表达动态端口。而「禁掉单播段的复用」是必需的（D-4 的端口块与
 > 「单播 socket 不设 `SO_REUSEADDR`」），否则同机多 Runtime 会互相吞包。
 > **代价**：`100 × seed 数` 个包的首扫（seed ≤ 16 时 ≤ 100 ms）；严格单向（配置方才能发现被配方）。
+> **双 socket（N-67）**：组播 socket（绑 `23100`）**只收不发**；`BEACON` 一律从单播 socket（`23101..23200`）发出，
+> 发往组地址或对端单播端口。稳态寻址记录的是**来源端口**——若让 `BEACON` 从组播 socket 发出，来源端口会是 `23100`，
+> 而它不在单播池内，稳态 `CAP_Q` 将全部落空。
 
 **三件套 + 一档**：
 
@@ -523,7 +526,7 @@ Message {
 | 平台 | 机制 |
 |---|---|
 | **Linux** | 以端点名派生一个**抽象命名空间 socket**（`@iocomm/<hash>`）。bind 成功 = 抢到；`EADDRINUSE` = 他进程持有。本进程自持的名字先查本地表。抽象命名空间**零残留**（进程死亡自动释放） |
-| **Windows** | 优先 `Global\iocomm_<hash>`（`CreateMutexW` + `ERROR_ALREADY_EXISTS`，跨会话可见）；创建失败（`SeCreateGlobalPrivilege` 不足，普通用户默认没有）时回退 `Local\iocomm_<hash>`（同会话可见，**同机跨会话的端点名唯一性不保证**），并在 `log_fn` 写 WARN。进程退出时内核自动回收句柄 |
+| **Windows** | 默认 `Global\iocomm_<hash>`（`CreateMutexW` + `ERROR_ALREADY_EXISTS`，跨会话可见）；`Global\` 命名空间的 mutex **不需** `SeCreateGlobalPrivilege`（该特权只约束 Global 命名空间的 file mapping / symbolic link，2026-11-23 订正）；创建失败（权限 / 策略异常）时回退 `Local\iocomm_<hash>`（同会话可见，**同机跨会话的端点名唯一性不保证**），并在 `log_fn` 写 WARN。进程退出时内核自动回收句柄 |
 | **本机 IPC（unix/pipe）** | 复用同一套名字锁；实际 socket 文件放 `/run/iocomm/` 或命名管道，不在 `/tmp` |
 
 **规则**：

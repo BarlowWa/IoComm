@@ -50,7 +50,7 @@ Server 2016 = build 14393。以下特性在它上面**不可用**：
 | `TCP_KEEPIDLE` / `TCP_KEEPINTVL` | ❌（Win10 1709+ 才有） | `SIO_KEEPALIVE_VALS` |
 | `SO_REUSEPORT` | ❌ | 单 acceptor + IOCP 分发 |
 | `SO_REUSEADDR` | ⚠️ 语义不同（会抢占端口） | 服务端用 `SO_EXCLUSIVEADDRUSE` |
-| **跨进程名字锁**（`CreateMutexW`） | ⚠️ `Global\` 命名空间需 `SeCreateGlobalPrivilege`（默认仅管理员 / 服务账户持有），普通用户进程创建失败 | **优先 `Global\iocomm_<hash>`（跨会话可见）；失败时回退 `Local\iocomm_<hash>`**（同会话可见，**同机跨会话的端点名唯一性不保证**），并写 `log_fn` WARN。见 [架构 §6.4](architecture.md#64-跨进程名表fr-15-三态查询) |
+| **跨进程名字锁**（`CreateMutexW`） | ⚠️ `Global\` 命名空间的 mutex **不受特权限制**（`SeCreateGlobalPrivilege` 只约束 Global 命名空间的 file mapping / symbolic link，**不含 mutex**；2026-11-23 按 Microsoft `kernel-object-namespaces` 官方文档订正）。真正的风险是 **`Global\` 对象对所有会话可见**——同一台机器上安全域外的会话可干扰或探测该锁；**且跨会话唯一性只在所有会话都走 `Global\` 时成立** | **默认 `Global\iocomm_<hash>`（跨会话可见）；创建失败时回退 `Local\iocomm_<hash>`**（同会话可见，**同机跨会话的端点名唯一性不保证**），并写 `log_fn` WARN。fallback 覆盖的是**对象已被其他安全上下文以冲突权限持有、或本地安全策略干预**这类异常，不是常规路径；需要会话隔离的部署请显式配置会话本地锁（见 [架构 §6.4](architecture.md#64-跨进程名表fr-15-三态查询)） |
 
 **可用**：Winsock 2、IOCP、命名管道、组播、`AcceptEx`/`ConnectEx`、overlapped IO。
 
@@ -75,7 +75,7 @@ Server 2016 = build 14393。以下特性在它上面**不可用**：
 | loopback TCP | ✅ | 兜底 |
 | AF_UNIX | ❌ | Server 2019+ 才有 |
 
-> **命名管道优先用 `mio::windows::NamedPipe`**（**mio 0.7.2 起就已提供**——2026-11-20 逐版本核对 `raw.githubusercontent.com` 上的源码：`v0.7.2` / `v0.7.10` / `v0.8.0` 的 `src/sys/windows/named_pipe.rs` 均存在，`mio::windows::NamedPipe` 在各版本都公开导出。**原文称「0.7.2 / 0.7.10 无此模块」是错的**。**feature 门在 0.7.6 更名为 `os-ext`，不是 0.8.0**：`v0.7.5` 的 `Cargo.toml` 只有 `os-util = []`；`v0.7.6` 起为 `os-ext = ["os-poll"]`（**即恒需 `os-poll`**），并保留 `os-util = ["os-ext"]` 作兼容别名；`v0.7.6` / `v0.7.10` / `v0.8.0` 的 `lib.rs` 都是 `#[cfg(all(windows, feature = "os-ext"))] pub mod windows`。**⚠️ `0.7.2` / `0.7.3` 在 crates.io 上已 yank**（实测 `crates.io/api/v1/crates/mio/{0.7.2,0.7.3}` 的 `yanked` 均为 `true`），故**实际可用下限是 `0.7.10`**；写 `0.7.2` 只为说明「该模块出现得比 0.8 早」。把 IOCP 转换为就绪模型，可直接接入同一 `Poll`）。**仅在目标 mio 版本不提供或行为不满足时**，才自研 overlapped-IO 实现。
+> **命名管道优先用 `mio::windows::NamedPipe`**（**该模块自 mio `0.7.2` 起提供**——2026-11-20 逐版本核对 `raw.githubusercontent.com` 源码：`v0.7.2` / `v0.7.10` / `v0.8.0` 的 `src/sys/windows/named_pipe.rs` 均存在并公开导出 `mio::windows::NamedPipe`。**feature 门在 `0.7.6` 更名为 `os-ext`**：`v0.7.5` 的 `Cargo.toml` 只有 `os-util = []`；`v0.7.6` 起为 `os-ext = ["os-poll"]`（**即恒需 `os-poll`**），并保留 `os-util = ["os-ext"]` 作兼容别名；`v0.7.6` / `v0.7.10` / `v0.8.0` 的 `lib.rs` 都是 `#[cfg(all(windows, feature = "os-ext"))] pub mod windows`。**⚠️ 可用下限是 `0.7.6`，不是 `0.7.10`**（2026-11-23 按 crates.io API 实测订正）：`0.7.0`–`0.7.5` 在 crates.io 上全部 `yanked = true`（**yank 的版本不能被新的依赖解析选中**，即便其源码存在也无法通过 `cargo add` / 版本上限解析使用），`0.7.6`–`0.7.11` 均 `yanked = false`；`0.7.6` 恰是 `os-ext` 首次出现的版本，故「第一个可用且带 `os-ext` 的命名管道版本」= **`0.7.6`**。把 IOCP 转换为就绪模型，可直接接入同一 `Poll`）。**仅在目标 mio 版本不提供或行为不满足时**，才自研 overlapped-IO 实现。
 >
 > **备选自研路径**：`iocomm-transport` 内建 `win_pipe` 模块，用 `CreateNamedPipeW` / `ReadFile` / `WriteFile` + `OVERLAPPED` 自管完成端口（估 800–1200 行 + 测试）。**S2 Spike 先验证 `mio::windows::NamedPipe`：可用则不做自研。**
 > → mio 方案为**主路径**；自研仅作兜底，其工作量已单列为 [架构 §10.4](architecture.md) 的「合计（自研命名管道）」。
