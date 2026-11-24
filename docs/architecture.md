@@ -36,7 +36,7 @@
 
 | Crate | 职责 | 依赖 |
 |---|---|---|
-| `iocomm-core` | 事件循环、计时器、缓冲、句柄表、错误码 | `mio` |
+| `iocomm-core` | 事件循环、计时器、缓冲、句柄表、错误码 | `mio ≥ 0.7.6`（Windows 命名管道需 `os-ext` feature；下限理由见[平台支持 §2.3](platform-support.md)，2026-11-24 固化，N-88） |
 | `iocomm-net` | 传输抽象 trait（`Transport` / `Listener` / `Conn`）+ 地址模型 | `core` |
 | `iocomm-transport` | 传输实现（tcp / unix / pipe / inproc；udp 为 v1.1）。Windows 管道优先用 `mio::windows::NamedPipe`，自研为备选。地址解析可直接用 `socket2`（ADR-001 依赖清单） | `core`, `net` |
 | `iocomm-discovery` | 发现策略 trait + 实现（可复用 `net` 的 socket 封装） | `core`, `net` |
@@ -404,7 +404,7 @@ NodeId = u64
 Message {
     from                // 来源连接 → C ABI: iocomm_conn_t
     source_node         // 来源节点 NodeId
-    sequence            // per-source 单调序号（排序与检漏的权威）；按连接计，重连后从 1 重计（§5.2c）
+    sequence            // per-connection 单调序号（排序与检漏的权威）；重连后从 1 重计（§5.2c）
     timestamp           // 发送方事件时间（附时钟同步状态；v1 恒不同步，见 §6.5）
     correlation_id      // 请求-应答关联
     payload             // 不透明字节
@@ -500,7 +500,7 @@ Message {
 
 | 阶段 | 怎么找对端的单播端口 | 依据 |
 |---|---|---|
-| **稳态** | 读对端 `BEACON` 的**来源端口**（`BEACON` 只从单播 socket 发出，故 = 对端单播端口） | 线格式 §8 规则 8（N-67） |
+| **稳态** | 读对端 `BEACON` 的**来源端口**（`BEACON` 只从单播 socket 发出，故 = 对端单播端口） | 线格式 §8 规则 9（N-67；2026-11-24 顺延） |
 | **bootstrap** | 向 `host:23101..23200` **逐端口发 `CAP_Q`**（100 个 16 B 包），收到 `CAP_A` 后记录源端口并转入稳态 | 线格式 §8.1 的 7 条规则 |
 | **重扫** | seed 派生的节点全过期后，按租约周期再来一轮 | 同上 |
 
@@ -566,7 +566,7 @@ Message {
 |---|---|
 | 目录 | **本机固定的每用户目录**（**不是** `state_dir`）：Linux `$XDG_RUNTIME_DIR/iocomm/local/`，无该变量时 `$HOME/.iocomm/local/`；Windows `%LOCALAPPDATA%\iocomm\local\`。所有 Runtime 共用这一个目录——"互相发现"与"`state_dir` 各自独立"（[§5.1b](#51b-节点身份nodeid) 要求每个 Runtime 用自己的 `state_dir`）本来就不该绑在一起 |
 | 文件名 | `<node_id>-<pid>.bin`（十六进制）。**不用 `process_epoch`**——它是 v1.1 的扩展（FR-9.3），v1 的任何 C 结构体里都没有；`pid` 在进程存活期内唯一，进程退出后的残留由租约清理。**同进程内两个 Runtime 被显式配成同一 `node_id`** 属配置错误，文件名相同 → 后写者覆盖，库不检测（与「跨进程共用 `state_dir`」不同：后者由 §5.1b 的属主标记检出并返回 `CONFLICT`） |
-| 内容 | **与 `BEACON` 的报文体同构**（[线格式 §8](api/wire-format.md)）：节点自述 TLV（`NODE_ID` / `NODE_NAME` / `WIRE_VERSION` / `LEASE_MS`）+ `ENDPOINTS` 条目（`name` + `transport` + **通告 `addr`**，取值规则与网络发现完全一致，见 [线格式 §8 规则 6](api/wire-format.md)）。**`NODE_NAME` 因此有明确来源**——就是 `runtime_config.node_name`，与组播路径的 `iocomm_node_info.name` 取值规则相同；不引入第二套格式 |
+| 内容 | **与 `BEACON` 的报文体同构**（[线格式 §8](api/wire-format.md)）：节点自述 TLV（`NODE_ID` / `NODE_NAME` / `WIRE_VERSION` / `LEASE_MS`）+ `ENDPOINTS` 条目（`name` + `transport` + **通告 `addr`**，取值规则与网络发现完全一致，见 [线格式 §8 规则 10](api/wire-format.md)）。**`NODE_NAME` 因此有明确来源**——就是 `runtime_config.node_name`，与组播路径的 `iocomm_node_info.name` 取值规则相同；不引入第二套格式 |
 | 写入 | **整文件重写 + rename 原子替换**（读者永远看不到半个文件）。触发点：端点创建 / 销毁 / 地址变化、以及**每个发现心跳周期**（刷新 mtime） |
 | 读取 | **每个发现心跳周期**扫描目录（不只启动时）：把每个**非本 Runtime** 的单元文件按 `BEACON` 的解析规则组装成**一条 `iocomm_node_info`**（`name` 取 `NODE_NAME` tag，`endpoints` 取 `ENDPOINTS` tag），并入同一节点表（与组播 / seed 的结果走同一条合并路径，`JOINED` / `UPDATED` / `LEFT` 语义不变）。**读取侧三道校验**：① 文件 ≤ `max_message_size`（防损坏或被恶意放大），超限视为无效并删除；② 文件内的 `NODE_ID` 必须与文件名中的 `<node_id>` 一致，不一致视为无效；③ **`NODE_ID` 相同的另一个单元文件**（同进程被配成同一 `node_id`，或显式 `node_id` 重复）→ 只保留 **mtime 较新**的那条，并在 `log_fn` 写一条 WARN（否则 `connect_node` 按 `node_id` 查找会歧义） |
 | 崩溃清理 | 进程 `kill -9` 后文件残留：**按 `lease_ms`（默认 6000 ms）判陈旧**——mtime 超过租约的文件被视作 `LEFT` 并删除（只由 `node_id` 最小的存活 Runtime 执行删除，避免多进程同时删同一文件的竞争；删失败无害）。与网络节点的租约语义同口径，不引入新概念 |
@@ -675,6 +675,7 @@ Message {
 | T7 | 故障可注入 | 丢包 / 乱序 / 重复 / 分配失败 |
 | T8 | 指标可读 | 从**公开** API 读，不做后门 |
 | T9 | 无内部线程模式 | 与托管模式共享实现 |
+| **T10** | **测试接缝清单（2026-11-24 补，N-86）** | 验收项依赖的进程内外观测手段，**须在 M0 建骨架时就位**：① **子进程探针**——崩溃 / 异常退出类断言（AC-E2 / AC-24）用「子进程跑 + 判退出码 ≠ 0」，不靠同进程 `catch`；② **线程数枚举**（AC-83）——Windows `GetProcessInformation` / Linux `/proc/self/task` 计数，只在测试构建暴露；③ **进程外 fd / RSS 采样**（AC-E3 / AC-E5）——`/proc/self/fd` + RSS、Windows `GetProcessMemoryInfo` / 句柄计数；④ **假时钟注入点**（T2）——全部超时经 `Clock` trait；⑤ **`FakeTransport` / 发现层注入口**（AC-90 / AC-92 / AC-133 / AC-135 / AC-136 / AC-137）——帧字节注入不经真实 socket；发现报文注入另需**可独立控制 `LEASE_MS` 上报值**与**可构造超长 `node_name`** 的测试配置钩子。这些**不是公开 ABI**，是测试基建；缺失任何一项都会让对应 AC 不可执行 |
 
 ---
 
@@ -735,7 +736,7 @@ enum ErrorCode {
 
 | # | 里程碑 | 产出 | 验收 |
 |---|---|---|---|
-| **M0** | 骨架 | C ABI 头（C99 可编译）+ crate 划分 + CI 三平台构建 | AC-P1 / AC-P5 / AC-18 / AC-24 / AC-35 / AC-95 |
+| **M0** | 骨架 | C ABI 头（C99 可编译）+ crate 划分 + CI 三平台构建 | AC-P1 / AC-P5 / AC-18 / AC-24 / AC-35 / AC-95 / **AC-E7** |
 | **M1** | inproc 闭环 | 句柄表（**Runtime 标签 + 代际 + 索引**，§5.1）+ Runtime + 端点/连接模型 + **跨进程名字表（§6.4）** + **端点名格式/长度校验（§c-abi 5.1a）** + **手动驱动语义（`run_once` / `run_for`）** + `inproc` 传输（FR-3.5–3.12） | AC-4 / AC-11 / AC-25 / AC-32 / AC-33 / AC-36 / AC-40 / AC-80 / AC-81 / AC-82 / AC-83 / AC-84 / AC-89 / AC-100 / AC-102 / **AC-108** / **AC-109** / **AC-111** / **AC-114** / **AC-115** / **AC-116** / **AC-120** / **AC-129** |
 | **M2** | TCP + 双向 | tcp 传输 + accept + connect + send/recv/subscribe + 异步排队超时 + **[线格式](api/wire-format.md)（HELLO 握手 · ERROR 帧 · 尺寸协商）** + **端点级套接字参数（`TCP_NODELAY` / backlog）** | AC-1 / AC-2 / AC-10 / AC-29 / AC-30 / AC-31 / AC-33b / **AC-33c** / AC-39 / AC-73 / AC-74 / AC-75 / AC-76 / AC-77 / AC-78 / AC-90 / AC-92 / AC-99 / AC-103 / AC-104 / **AC-106** / **AC-110** / **AC-112** / **AC-113** / **AC-117 / AC-118 / AC-119** / **AC-122** |
 | **M3** | 状态与监控 | 心跳 + 条件集 + 指标 + 诊断（JSON 结构见 AC-94）+ **消息监控（信封级）** + **自动重连语义** | AC-3 / AC-5 / AC-6 / AC-12 / AC-13 / AC-15 / AC-20 / AC-27 / AC-28 / AC-37 / AC-41 / AC-42 / AC-43 / AC-44 / AC-45 / AC-53 / AC-55 / AC-57 / AC-59 / AC-64 / AC-68 / AC-71 / AC-72 / AC-86 / AC-91 / AC-94 / AC-101 / **AC-105** / **AC-121** / **AC-123** / **AC-124** / **AC-125** / **AC-126** / **AC-132** |
@@ -761,7 +762,7 @@ M0 ──► M1 ──► M2 ──┬──► M3
 | Spike | 目的 | 判据 | 失败则 |
 |---|---|---|---|
 | **S1 工具链** | x86_64 / aarch64 / WS2016 上编出 C ABI 的 staticlib + cdylib | 三平台跑通最小 TCP echo | 重评语言（ADR-001 翻转条件） |
-| **S2 Windows 命名管道** | 验证 `mio::windows::NamedPipe` 可用性（**首选**）或自研 overlapped IO（备选） | ① 能完成 pipe 收发并接入同一 loop；② **同一端点上 ≥2 个并发客户端**（`mio` 的 `NamedPipe::new` 写死 `FILE_FLAG_FIRST_PIPE_INSTANCE`，单实例名放不下第二个客户端——**②不过即判 mio 不可直接使用**，见[平台支持 §2.3](platform-support.md)） | 若①通过②不过：按「每连接唯一管道名 + 名字交换」或自研方案重估；两者均不可行才回退 loopback TCP（约 2× 延迟） |
+| **S2 Windows 命名管道** | 验证 `mio::windows::NamedPipe` 的**实际行为**（IOCP→就绪转换、接入同一 `Poll`、字节模式；**不是**「模块是否存在」，存在性已核实——首选）或自研 overlapped IO（备选） | ① 能完成 pipe 收发并接入同一 loop；② **同一端点上 ≥2 个并发客户端**（`mio` 的 `NamedPipe::new` 写死 `FILE_FLAG_FIRST_PIPE_INSTANCE`，单实例名放不下第二个客户端——**②不过即判 mio 不可直接使用**，见[平台支持 §2.3](platform-support.md)） | 若①通过②不过：按「每连接唯一管道名 + 名字交换」或自研方案重估；两者均不可行才回退 loopback TCP（约 2× 延迟） |
 | **S3 发现** | 组播/多网卡/单播兜底 | 1 s 内发现、无假阳性、切网卡能恢复 | 单播 seed 成为默认路径 |
 
 ### 10.4 工作量估算（人日，1 名熟悉 Rust 的工程师）

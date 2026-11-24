@@ -943,7 +943,7 @@ int32_t iocomm_connect_node_async(iocomm_runtime_t rt,
 
 - **`iocomm_endpoint_info.addr` = 通告值（可拨号）**，**不是**原始监听值。
   发布端点能力时：若 `listen_addr` 的地址是通配地址（`0.0.0.0` / `[::]`），替换为本端在该报文出口网卡上的具体地址；
-  若端口为 0，替换为实际监听端口。组播信标的出口地址取决于 `iface_index`；因此**同一端点在不同网卡上可能通告不同地址**——以最近一次收到的报文为准。
+  若端口为 0，替换为实际监听端口。组播信标的出口地址取决于 `iface_index`；因此**同一端点在不同网卡上可能通告不同地址**——**优先级为单播路径（`CAP_A` / 单播 `BEACON`）> 组播 `BEACON`**，只有从未收到过单播路径时才用组播值；路径切换写 DEBUG 日志（唯一口径见[线格式 §8](wire-format.md)「同一端点的通告地址」，验收 AC-133；2026-11-24 由「以最近一次收到的报文为准」改为按路径定优先级，避免地址抖动——F-02）。
 - **`iocomm_endpoint_local_addr()` = 原始监听值**（通配地址原样保留，端口 0 换成实际端口），供本端排障使用。
 - 理由：接收端不知道发送端的监听网卡，只有发送端知道「哪些地址能拨通自己」。在接收端做替换需要猜测源地址并额外记录「信标源 IP」，而 `ENDPOINTS` 是多端点共享一个源地址——发送端替换更简单且唯一。
 
@@ -1240,7 +1240,7 @@ int32_t  iocomm_conn_get  (iocomm_runtime_t rt, iocomm_endpoint_t ep,
  * 需要几何隔离时把它们拆成不同端点；严格 per-peer 隔离不在 v1 范围。
  *
  * **代价二：队头阻塞**。队列严格 FIFO、不分连接轮转——队头项所属连接写不动时，
- * 后续项**不会**跳过（跳过会破坏同一连接内的顺序，而顺序是 per-source `sequence` 的前提）。
+ * 后续项**不会**跳过（跳过会破坏同一连接内的顺序，而顺序是 per-connection `sequence` 的前提；2026-11-24 订正术语，F-15）。
  * 这是共享队列模型的必然结果，不是实现缺陷。
  *
  * 一个端点 = 一条发送队列 + 一条接收队列 + 一个策略（ADR-002）。
@@ -1879,7 +1879,8 @@ struct iocomm_stats {
                                     * 仅当本 Runtime 只有 inproc 连接时恒 0，混合传输时只累计 tcp / unix / pipe 的超时 */
     uint64_t reconnects;           /* **inproc 连接不产生重连**（2026-11-11，D-5 / N-58：不适用 FR-4.4）；
                                     * 仅当本 Runtime 只有 inproc 连接时恒 0 */
-    uint64_t discovery_oversize;   /* 因单条超 1400 B 而未发送的发现条目数（FR-2.9） */
+    uint64_t discovery_oversize;   /* 因单条超过 1400 B、或节点名超过 255 B 而未发送的发现条目数（FR-2.9）；
+                                    * **在发送侧计数**——接收方只是收不到，无从计数（2026-11-24，F-17 / N-70） */
     uint64_t protocol_errors;      /* 收到 ERROR 帧或判定帧损坏的次数（v1） */
     uint64_t audit_events;         /* 已送交 audit_fn（v1：已写 log_fn 的 AUDIT 类别）的事件数 */
 

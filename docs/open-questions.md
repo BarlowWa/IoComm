@@ -554,6 +554,14 @@
 
 > **同时修正的文档瑕疵**（非缺陷，仅登记）：`§8.4` 更正块把 `AC-104` 引作 `requirements.md:359`（已漂移，正文已改用行名引用）；`§9.6c` 引言说「末行两条」而表内只有两条且其下正文自相矛盾；`§10.5b` 有两处重复表头与一处缺失的表体分隔空行，使 §10.5c 标题被吸进表格前；文首 `#10` 自引用锚点与 GitHub slug 不符（标题含「对」字但 slug 不含破折号）。
 
+### 10.6 平台侧待核实（原 platform-support §7，登记不阻塞）
+
+| 项 | 性质 | 说明 |
+|---|---|---|
+| **RHEL 7 ELS 结束日期** | **外部事实，两份来源矛盾**（2026-06 vs 2028-06） | 须向 Red Hat 核实。**不影响 v1**：`platform-support.md` 已澄清 RHEL 7 是 best-effort、不列入验收，glibc 2.17 基线顺带兼容它 |
+| **麒麟/UOS 的官方支持终止日期** | 外部事实，无统一公开生命周期表 | 多为合同项；到具体项目按合同处理 |
+| ~~**麒麟/UOS 是否提供官方容器镜像**~~ | **已核实（2026-11-20 / 2026-11-24 复核）：两家都有，且均有 arm64** | 麒麟 `cr.kylinos.cn`（公共项目 `kylin`，`v10sp3` 有 `amd64` 与 `arm64` 两条，各 ~91 MiB，经 Harbor API 逐个核实）；UOS `registry.uniontech.com`（门户 `uoscr.chinauos.com`，`uos-server-base/` 下 **8 个变体**，其中 4 个 `uos-server-20-1070*` **以多架构 manifest index 同时提供 amd64 + arm64**，另 4 个是 loongarch64 / sw64 变体——**2026-11-24 订正**：原文「9 个变体 / 未见 arm64」有误，逐仓表见 `platform-support.md` §7.1）。**不影响设计的结论**：容器只覆盖构建与部分冒烟，`AC-P4` 仍要求实机 |
+| **国产网卡的 PTP 硬件时间戳支持** | 信息缺口 | 与 `clock_synced` 恒 0（N-11）无冲突——v1 不做时间同步；仅当 v2 引入 PTP 时才需要 |
 ### 10.7 2026-11-23 第二轮独立审查收尾（N-66 / N-67）
 
 > **来源**：2026-11-20 的 6 路独立只读审查（报告在 `.tmp_research/review-2026-11-20/`）。N-66 已于 2026-11-20 落笔（见 `requirements.md` 变更记录）；本节补 N-67 与审查中新登记、尚未收口的条目。
@@ -567,11 +575,33 @@
 | **N-71** | **B3（登记）** | **`iocomm_endpoint_set_overflow` v1 导出但无 FR / 无 v1 AC，且 `0` 语义与全库冲突** | `c-abi.md:1232`「0 = 恢复默认」 vs §5.0 规则 3「没有恢复默认」。**2026-11-24 已落笔并裁决**：取 **0 = 撤销端点级覆盖**——清除端点的「显式设置」标志，回落到「当前生效的 runtime 级值」（tune 设过用 tune，否则用创建期 `default_overflow_policy`），之后 tune 重新作用于该端点。§5.0 规则 3 补「只约束 `tune_config`」的限定、`set_overflow` 注释重写、FR-4.5 补运行期调整语义、新增 **AC-130**（归 M5）。**否决**「0 = INVALID_ARGUMENT」（端点一旦显式设置就永远无法回到跟随全局）与「0 = 保持当前」（静默无效，调用方以为已恢复） |
 | **N-72** | **B3（登记）** | **三类外部事实表述有误**（详见 `.tmp_research/review-2026-11-20/fact-check-external.md`） | ① `SeCreateGlobalPrivilege` 只约束 Global **file mapping / symbolic link**，**不含 mutex**——「普通用户建 `Global\` mutex 失败」不成立；② mio 可用下限是 **0.7.6**（`os-ext=["os-poll"]` 起始），不是 `platform-support.md:78` 写的 0.7.10（0.7.0–0.7.5 全 yank）；③「libuv/Asio/libevent/…均无任意线程同步枚举」过绝对——libevent 有 `event_base_foreach_event`。**2026-11-23 三条均已落笔**：① `platform-support.md` §2.1 / `architecture.md` §6.4 / `requirements.md` §4.1（并回写 N-30 行）；② `platform-support.md` §2.3 mio 段（主会话经 crates.io API 复验 0.7.0–0.7.5 yanked、0.7.6 起 `os-ext`）；③ `requirements.md:222` / `c-abi.md:1931`（限定为「连接」并把 libevent 列为 event 枚举的旁证） |
 
-### 10.6 平台侧待核实（原 platform-support §7，登记不阻塞）
+### 10.8 2026-11-24 线格式批次（N-73～N-85）
 
-| 项 | 性质 | 说明 |
-|---|---|---|
-| **RHEL 7 ELS 结束日期** | **外部事实，两份来源矛盾**（2026-06 vs 2028-06） | 须向 Red Hat 核实。**不影响 v1**：`platform-support.md` 已澄清 RHEL 7 是 best-effort、不列入验收，glibc 2.17 基线顺带兼容它 |
-| **麒麟/UOS 的官方支持终止日期** | 外部事实，无统一公开生命周期表 | 多为合同项；到具体项目按合同处理 |
-| ~~**麒麟/UOS 是否提供官方容器镜像**~~ | **已核实（2026-11-20 / 2026-11-24 复核）：两家都有，且均有 arm64** | 麒麟 `cr.kylinos.cn`（公共项目 `kylin`，`v10sp3` 有 `amd64` 与 `arm64` 两条，各 ~91 MiB，经 Harbor API 逐个核实）；UOS `registry.uniontech.com`（门户 `uoscr.chinauos.com`，`uos-server-base/` 下 **8 个变体**，其中 4 个 `uos-server-20-1070*` **以多架构 manifest index 同时提供 amd64 + arm64**，另 4 个是 loongarch64 / sw64 变体——**2026-11-24 订正**：原文「9 个变体 / 未见 arm64」有误，逐仓表见 `platform-support.md` §7.1）。**不影响设计的结论**：容器只覆盖构建与部分冒烟，`AC-P4` 仍要求实机 |
-| **国产网卡的 PTP 硬件时间戳支持** | 信息缺口 | 与 `clock_synced` 恒 0（N-11）无冲突——v1 不做时间同步；仅当 v2 引入 PTP 时才需要 |
+> **来源**：`.tmp_research/review-2026-11-20/wire-format-review.md` 的 F-02～F-19，逐条对当前文档复核后落笔。**本批全部已在同一提交内修完**，不涉 ABI 结构体。
+
+| ID | 原严重度 | 项 | 处置 |
+|---|---|---|---|
+| **N-73** | major（F-09） | 发现报文「连接读超时」无定义；半帧字节不刷新 `last_rx_ns` | **已落笔**：线格式 §8 规则 3 补「收到本 socket 上任意字节都刷新最后活动时间」；连接侧的「无独立读超时」上一批已订正 |
+| **N-74** | major（F-06） | seed bootstrap 的「确认」按主机判定 → 同机多 Runtime 的其余节点永久不可见 | **已落笔**：§8.1 规则 3/4 改为**按 (seed, 源端口) 节点**确认、部分过期时**定向单点重探**；AC-7 新增对照组 3（A2 过期后必须能发现 A3） |
+| **N-75** | minor（F-02） | 多网卡下通告地址在组播 / 单播两条路径竞争时抖动 | **已落笔**：线格式 §8 新增「同一端点的通告地址」段——**单播路径 > 组播路径**；`c-abi.md` 同步；新增 **AC-133** |
+| **N-76** | minor（F-03） | `ERROR.detail(u32)` 装不下 `FRAME_TOO_LARGE` 的帧长（最大 ~8 GiB） | **已落笔**：`detail` 取**饱和值** `min(帧长, 0xFFFFFFFF)`，其余 reason 填 0；**AC-134①** |
+| **N-77** | minor（F-04） | 握手前收到 `HELLO_ACK` 按「其他帧 → 关闭」会误杀（v2 对端可能发） | **已落笔**：§6 表格拆行——握手前 `HELLO_ACK` **忽略**，其他帧才关闭；**AC-135①** |
+| **N-78** | plausible（F-07） | 发现报文的 `WIRE_VERSION` 不兼容无处置规则；变化是否触发 `UPDATED` 未定义 | **已落笔**：§8 新增规则 6——不兼容节点**照常入表**、`connect_node` 时才失败；`WIRE_VERSION` 变化**触发 `UPDATED`** |
+| **N-79** | minor（F-08） | `LEASE_MS` 是发送方自报，与接收方 `lease_ms` 谁说了算未定义（且无消费方） | **已落笔**：接收方**一律忽略** `LEASE_MS`，租约只以接收方配置为准；**AC-136** |
+| **N-80** | minor（F-10） | `hb_ack` 回填「最近一次」在双向同时发心跳时无配对边界；`hb_seq` 回绕未定义 | **已落笔**：明确「回填**本端最近一次收到的**对端 `hb_seq`」；`hb_seq` 从 1 自增、非回绕语义（2 s 周期下约 272 年），v1 不做模算术 |
+| **N-81** | minor（F-12） | `flags.bit0` 的「读方必须支持两种端序」是永不触发的 dead code，`bit0 = 0` 未命名 | **已落笔**：v1 **固定 little-endian**，`bit0 = 0` 或任何保留位 → `MALFORMED`；**AC-135②** |
+| **N-82** | minor（F-14） | 「先按 `magic` 区分帧/发现报文」未限定 socket 类型，TCP 上出现 `IOCD` 可绕过「未知帧类型关闭」 | **已落笔**：§8 补**作用域**——发现报文唯一传输是 UDP；连接上 `IOCD` → `MALFORMED`，UDP 上 `IOCM` → 丢弃 |
+| **N-83** | minor（F-15） | `SEQ` 的「per-source」与「按连接计」术语混用 | **已落笔**：改为 **per-connection**（与 `SOURCE_NODE` 无关），`c-abi.md` 同步 |
+| **N-84** | minor（F-16） | `HELLO.abi_major`「仅供诊断」但全库无消费方，与 C ABI `abi_major` 同名易混 | **已落笔**：字段改名 `reserved_abi`、v1 恒 0、接收方忽略（20 B payload 宽度不变） |
+| **N-85** | minor（F-17） | `NODE_NAME` 无长度上限，与「单条报文 ≤ 1400 B」的交互未定义 | **已落笔**：`NODE_NAME ≤ 255 B`；超限**不发送该节点**并计 `stats.discovery_oversize`（本机单元文件同规则）；**AC-137** |
+
+> **同批其他落笔（无独立 N 编号，附记）**：分页组装的**乱序 / 重复页 / `PAGE_TOTAL` 变化 / 半张表超时与内存上界**（F-19，AC-134③）；发现报文的正经规则**继承 §3 规则 1–4**、必填项 `NODE_ID` / `PAGE_NO` / `PAGE_TOTAL`（F-18，AC-134②）；**组播 TTL 显式定为 1**（§8.1）。
+### 10.9 2026-11-24 验收登记批次（N-86～N-88）
+
+> **来源**：`req-arch-review.md` 的 T3「可测试性接缝缺失」，以及 NFR 覆盖盘点。三项**已在同一提交内落笔**。
+
+| ID | 原严重度 | 项 | 处置 |
+|---|---|---|---|
+| **N-86** | major（req-arch T3） | 架构 §7 的 T1–T9 没有「子进程探针 / 线程数枚举 / 进程外 fd-RSS 计数」接缝，而 AC-E2 / AC-24 / AC-83 / AC-E3 / AC-E5 全依赖它们 | **已落笔**：架构 §7 新增 **T10**（测试接缝清单）；相关 AC 在正文注明依赖哪条接缝 |
+| **N-87** | major（req-arch T3） | NFR-5（确定性）没有显式覆盖列；NFR-6 / NFR-7 / NFR-8 此前**没有任何验收落点** | **已落笔**：NFR 表下新增「非功能需求 → 验收的落点」映射；新增 **AC-E7**（离线构建 / 产物大小 / 许可证），归 **M0**；NFR-5 的落点写死为 AC-E1 + AC-123 / AC-124 |
+| **N-88** | minor（req-arch R-2 / R-3） | S2 仍写「验证…**可用性**」（可读作存在性），且 mio 版本下限与 feature 门未落到决策处（cr-abi §2 crate 表 / 架构 §10.3） | **已落笔**：本批已在 S2 判据写明「行为验证 + ≥2 并发客户端」；mio 下限 `0.7.6` / `os-ext` 已在 `platform-support.md §2.3` 给出；**版本约束已固化进架构 §2 的 crate 表**（`iocomm-core` 行），S2 判据引用同一值 |
