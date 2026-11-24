@@ -12,7 +12,7 @@
 |---|---|
 | **只用 C 类型** | 不出现 Rust 类型、C++ 类型、STL、异常 |
 | **C99 可编译** | 头文件必须能被纯 C 编译器编译（CI 守卫） |
-| **不透明整数句柄** | 所有对象（Runtime / 端点 / 连接 / 订阅 / 快照 / 监控者，共六类）都是 `uint64_t`，共用同一张句柄表；**Runtime 是表的主人，不占 `max_handles`**（名额只计五类对象句柄，见 §6.0）。**C ABI 中不出现任何 `void*` 型对象** |
+| **不透明整数句柄** | 所有对象（Runtime / 端点 / 连接 / 订阅 / 快照 / 监控者，共六类）都是 `uint64_t`；**每个 Runtime 一张句柄表，六类对象在该表内共用表结构**，跨 Runtime 的句柄一律拒绝（见 §2 编码、§6.0）；**Runtime 是表的主人，不占 `max_handles`**（名额只计五类对象句柄，见 §6.0）。**C ABI 中不出现任何 `void*` 型对象** |
 | **定宽整数** | `int32_t` / `uint64_t`；**禁止** `long` / `size_t` / `bool` 上 ABI |
 | **枚举只提供符号名** | C 枚举的底层宽度是**实现定义**的（MSVC/GCC 默认 4 字节，`-fshort-enums` 下可变），不能上 ABI。**公开结构体字段与函数出参/入参一律用定宽整数承载枚举值**（`uint8_t` / `uint32_t` / `int32_t`），枚举类型本身只用于定义常量名。0 一律保留为「默认 / 保持当前值」（见 §5.0、§6.1） |
 | **版本协商** | 结构体首字段 `size` + 版本号；**输入**结构体只允许尾部追加；**输出**结构体布局冻结（§2 末注、§10） |
@@ -35,8 +35,13 @@ extern "C" {
 #define ICOMM_ABI_MAJOR 1
 #define ICOMM_ABI_MINOR 0
 
-/* 所有句柄的统一编码：高 32 位代际 + 低 32 位索引。
- * 索引与代际均从 1 开始；0 是无效句柄。 */
+/* 所有句柄的统一编码（2026-11-24 裁决，N-68）：
+ *   高 32 位：代际（从 1 起）
+ *   中  8 位：Runtime 标签（由进程级计数器分配，从 1 起；每进程至多 255 个 Runtime）
+ *   低 24 位：索引（从 1 起，0 保留为无效句柄）
+ * 三段的 0 都是保留值，故任何合法句柄都非 0。
+ * 标签的作用：把 A 的句柄传给 B 时**必然**返回 STALE_HANDLE，而不是命中 B 同号对象。
+ * 库在每次查找时校验 种类 → Runtime 标签 → 代际，任一不符即 STALE_HANDLE（架构 §5.1）。 */
 typedef uint64_t iocomm_handle_t;
 
 typedef iocomm_handle_t iocomm_runtime_t;     /* Runtime */
@@ -187,7 +192,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
 
 | 函数族 | 可能的错误码（`OK` 除外） |
 |---|---|
-| `iocomm_runtime_create` | `INVALID_ARGUMENT`（`cfg` 为 NULL / `max_message_size > 1 GiB` 或 **< 56 B**（见 §6.0）/ `queue_budget_bytes` 或 `queue_total_bytes` 非 0 且 **< 1 KiB** / 枚举非法 / **`node_id == 0` 时 `state_dir` 为空或不可写**）、`CONFLICT`（`node_id == 0` 时 `state_dir` 的名字文件已被**另一存活进程**占用，见 `runtime_config.node_id` 注释）、`RESOURCE_EXHAUSTED`、`INTERNAL` |
+| `iocomm_runtime_create` | `INVALID_ARGUMENT`（`cfg` 为 NULL / `max_message_size > 1 GiB` 或 **< 56 B**（见 §6.0）/ `queue_budget_bytes` 或 `queue_total_bytes` 非 0 且 **< 1 KiB** / **`max_handles > 16777215`**（句柄索引 24 位，见 §6.0）/ 枚举非法 / **`node_id == 0` 时 `state_dir` 为空或不可写**）、`CONFLICT`（`node_id == 0` 时 `state_dir` 的名字文件已被**另一存活进程**占用，见 `runtime_config.node_id` 注释）、`RESOURCE_EXHAUSTED`（**本进程存活 Runtime 已达 255 个**，Runtime 标签耗尽，见架构 §5.1）、`INTERNAL` |
 | `iocomm_runtime_start` | `STALE_HANDLE`、`INTERNAL`（Running 上重复调用幂等 `OK`）；**Stopped 下见下行**（`CLOSED`）。**无 `WOULD_DEADLOCK`、无 `TIMEOUT`、无 `WOULD_BLOCK`**——它不等待任何东西（manual 下只做状态迁移、不启动线程，见 §4） |
 | `iocomm_runtime_drain` | `STALE_HANDLE`、`WOULD_BLOCK`（**manual 模式**下仍有在途操作，见下方注释）、`TIMEOUT`（**owned 模式**等满 `timeout_ms` 仍未收敛；此时**不保证已排空**）、`WOULD_DEADLOCK`（**`timeout_ms > 0` 且在 loop 线程或回调内**——owned 下它要等 IO 线程收敛，等待即自锁；`timeout_ms == 0` 不等待，**不返回此码**）、`INTERNAL`（Stopped 下合法） |
 | `iocomm_runtime_stop` | `STALE_HANDLE`、`TIMEOUT`、`WOULD_DEADLOCK`（**loop 线程或回调内**且 `timeout_ms > 0`——它要等 IO 收敛，等待即自锁；`timeout_ms == 0` 不等待，**不返回此码**）、`INTERNAL`（Stopped 下幂等） |
@@ -204,7 +209,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
 | `iocomm_endpoint_count` | **无错误通道**（AC-95 豁免）：签名无 `err`；`rt` 无效时返回 **0**，与「该 Runtime 没有端点」不可区分——调用方若需区分，用 `iocomm_endpoint_get` 或任何带 `err` 的入口探测 |
 | `iocomm_endpoint_name_state` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INTERNAL`（错误码仍走 `err`，返回值恒为 0） |
 | `iocomm_endpoint_local_addr` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（**纯出站端点**没有监听地址，见 §5.1c 规则 1）、`RESOURCE_EXHAUSTED`、`INTERNAL` |
-| `iocomm_endpoint_set_overflow` | `STALE_HANDLE`、`INVALID_ARGUMENT`（枚举非法）、`INTERNAL` |
+| `iocomm_endpoint_set_overflow` | `STALE_HANDLE`（含**句柄属于其他 Runtime**）、`INVALID_ARGUMENT`（枚举非法）、`INTERNAL` |
 | `iocomm_endpoint_accept` | `STALE_HANDLE`、`INVALID_ARGUMENT`（**纯出站端点**——`listen_transport` 与 `listen_addr` 均空，§5.1c 规则 1——没有可交付的入站连接）、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `INVALID_STATE`**——它与端点级收消息（`iocomm_subscribe(ep)` / `iocomm_endpoint_recv(ep)`）是**两条正交的轴**，可任意顺序注册（2026-11-05，N-37，见 §6.4 开头的「正交性」段） |
 | `iocomm_subscribe` / `iocomm_conn_subscribe` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（`recv` 已启用，§6.4 二选一；`conn_subscribe` 另有「该连接已由端点级订阅 / 拉取持有」，见 §5.2）、`RESOURCE_EXHAUSTED`、`INTERNAL` |
 | `iocomm_conn_condition_subscribe` / `iocomm_endpoint_condition_subscribe` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `INVALID_STATE`**——状态订阅与消息接收是两条独立的通道，不受 §6.4 的 `subscribe` / `recv` 二选一约束 |
@@ -418,7 +423,7 @@ typedef struct iocomm_tune_config {
     uint32_t max_message_size;
 
     uint64_t heartbeat_ms;         /* 0 = 保持当前；默认 **2000 ms**（架构 §6.2 同一权威值） */
-    uint64_t heartbeat_miss_limit; /* 连续丢 N 次未收到心跳判死；0 = 保持当前；默认 **3** */
+    uint64_t heartbeat_miss_limit; /* 判定窗口内发出的 hb_seq 无一被 ACK 回填即判死；0 = 保持当前；默认 **3** */
 
     uint32_t iface_index;          /* 0 = 保持；否则改为指定网卡 */
     uint8_t  overflow_policy;      /* ICOMM_OVERFLOW_*；0 = 保持；作用于全部端点 */
@@ -571,7 +576,7 @@ const iocomm_abi_header* iocomm_abi_version(void);
 **规则**：
 1. `tune_config` 的 `iface_index` 作用于**全部端点与发现**；`endpoint_config.iface_index` 与 `discovery_config.iface_index` 只作用于各自对象。**若同时设置，以更具体的那个为准**（端点 > 全局）。
 2. **发现的心跳/租约的生效顺序**：`iocomm_discovery_start` 时以 `discovery_config.heartbeat_ms/lease_ms` 为**初值**；之后 `tune_config.discovery_heartbeat_ms/lease_ms` 覆盖它（0 = 保持）。`discovery_config` 的这两个字段**只在 `discovery_start` 这一刻生效**，不参与运行期的后续覆盖判断。
-3. `tune_config` 中值为 0 表示「保持当前值」；**没有「恢复默认」的语义**（要恢复请重建 Runtime）。
+3. `tune_config` 中值为 0 表示「保持当前值」；**没有「恢复默认」的语义**（要恢复请重建 Runtime）。**本条只约束 `tune_config`**：`iocomm_endpoint_set_overflow(…, 0)` 的 0 是「**撤销端点级覆盖**」，见该函数注释与 [FR-4.5](../requirements.md)——两处 0 不冲突（2026-11-24 裁决，N-71）。
 4. `runtime_config` 中 `driver_mode` / `node_id` / `state_dir` / `node_name` / `log_fn` / `audit_fn` / `max_handles` / `monitor_budget_bytes` 是**创建期参数**，传给 `iocomm_runtime_reconfigure` 不适用（它只收 `iocomm_tune_config`）。
 5. **热更新的作用对象**：`tcp_nodelay` 对已建立连接与已监听 socket 立即生效；`listen_backlog`
    **只对新建监听 socket 生效**（`listen()` 之后不可改）——与「`max_message_size` 对已握手连接冻结」
@@ -1107,7 +1112,7 @@ int32_t  iocomm_conn_get  (iocomm_runtime_t rt, iocomm_endpoint_t ep,
 | `max_message_size` | **1 MiB** | 字节 | 见 §9.3；**上限 1 GiB**；**下限 56 B**（`20` 帧头 + `SEQ`/`TS_SEND`/`SOURCE_NODE` 三项必填 TLV 共 36 B，低于此值则任何 `DATA` 帧都无法通过校验） |
 | `queue_budget_bytes` | **64 MiB** | 字节 | **每条**收发队列的字节上限（**与 `max_message_size` 无关**，不与之相乘）。**可被 `endpoint_config.queue_budget_bytes` 覆盖**（N-63） |
 | `queue_total_bytes` | **256 MiB** | 字节 | 本 Runtime **全部**收发队列的字节总预算，含在途入站帧缓冲。**无端点级覆盖、不按端点均分**（N-63） |
-| `max_handles` | **4096** | 个 | 本 Runtime 内**五类对象句柄合计**（endpoint / conn / subscription / snapshot / monitor），**不含 Runtime 自身**（Runtime 是句柄表的主人，不占名额）；**入站连接只在交付时计入**——双向 HELLO 完成后 `accept` 分配 conn 句柄时才占用；**握手期的内部会话占位不分配句柄、不占名额**（§5.2、线格式 §5）。**槽位按需增长、不按本值预分配**（架构 §5.1），故它是**准入上限**而非内存预留 |
+| `max_handles` | **4096** | 个 | 本 Runtime 内**五类对象句柄合计**（endpoint / conn / subscription / snapshot / monitor），**不含 Runtime 自身**（Runtime 是句柄表的主人，不占名额）；**入站连接只在交付时计入**——双向 HELLO 完成后 `accept` 分配 conn 句柄时才占用；**握手期的内部会话占位不分配句柄、不占名额**（§5.2、线格式 §5）。**槽位按需增长、不按本值预分配**（架构 §5.1），故它是**准入上限**而非内存预留。**上限 `16777215`**（句柄索引 24 位，2026-11-24 N-68）——超过 → `INVALID_ARGUMENT` |
 
 **队列的三层约束（唯一口径，2026-11-18 定，N-62 / N-63）**：
 
@@ -1175,7 +1180,7 @@ int32_t  iocomm_conn_get  (iocomm_runtime_t rt, iocomm_endpoint_t ep,
   **不交付、不触发 `accept` 回调、立即 FIN 关闭该连接**（不留内部会话，避免长期占 fd），并写 `log_fn` 的 **ERROR**（含端点名与对端地址）。
   与握手表满同口径——**不**计入 `protocol_errors` / `queue_dropped`。选择关闭而不是「排队等句柄」的理由：排队会无限期占用一条已可用的 socket，且在内存压力下（表满往往正是内存/资源紧张）把问题放大。
   **调用方如何自查容量**：`iocomm_conn_count(rt, 0)` 返回**实时存活连接数**（含 `ep_owner == 0` 的连接），但**仅限 loop 线程调用**（架构 §3.3 线程安全契约；owned 模式下应用线程调用属 UB，见 §5.2 函数原型注释与 §8 dump 注释）——应用线程要数连接请用 `iocomm_diagnostic_dump` 的 `"connections"` 数组；**五类对象句柄合计（Runtime 不占）的占用没有公开计数**——调用方须据 `max_handles` 与自己创建的端点 / 订阅 / 快照 / 监控者数量自行估算。两者之差（如"连接数远小于 `max_handles` 却仍被拒"）说明名额被非连接类句柄占住。验收：**AC-113**。
-- **每个 Runtime 有独立的句柄表与计数**（AC-80 允许多个 Runtime 并存）。
+- **每个 Runtime 有独立的句柄表与计数**（AC-80 允许多个 Runtime 并存）。**句柄编码含 Runtime 标签**（§2；架构 §5.1）——把 A 的句柄传给 B 的任何入口**一律返回 `STALE_HANDLE`**，绝不命中 B 的同号对象（2026-11-24 裁决，N-68）；**每进程至多 255 个存活 Runtime**，超出时 `runtime_create` 返回 `RESOURCE_EXHAUSTED`。验收：**AC-129**。
 
 - **Runtime 是「资源隔离的单位」，不是「线程单位」（2026-11-18 澄清，N-64）**：
   - Runtime 持有**自己的**句柄表、队列、连接、订阅、监控者，以及**至多一个**事件循环线程
@@ -1249,8 +1254,18 @@ typedef enum iocomm_overflow_policy {
     ICOMM_OVERFLOW_ERROR       = 4,  /* 报错 / 丢弃并计数（命令、报警常用） */
 } iocomm_overflow_policy;
 
-/* 运行期设置某端点的策略（等价于 endpoint_config.overflow_policy，
- * 用于创建后调整）。0 = 恢复为 runtime 默认。 */
+/* 运行期设置某端点的策略（等价于 endpoint_config.overflow_policy，用于创建后调整）。
+ *
+ * `policy` 取 1–4（ICOMM_OVERFLOW_*）。设置成功后该端点进入「端点级显式设置」状态，
+ * 此后 `tune_config.overflow_policy` 的热更新**不再作用于它**（§5.0 优先级表）。
+ *
+ * `policy = 0` = **撤销端点级覆盖**（2026-11-24 裁决，N-71）：清除该端点的「显式设置」标志，
+ * 使其回落到**当前生效的 runtime 级值**——`tune_config.overflow_policy` 设置过则用它，
+ * 否则用创建期 `runtime_config.default_overflow_policy`；之后 tune 的热更新重新作用于该端点。
+ * 这是 `set_overflow` 专有的语义，**不改变 §5.0 规则 3**（那条约束的是 `tune_config` 的 0）。
+ *
+ * 其余值 → INVALID_ARGUMENT；句柄失效 / 属于其他 Runtime → STALE_HANDLE。
+ * 只影响此后入队判定的策略，**已在队列中的消息不追溯处理**。验收：AC-130。 */
 int32_t iocomm_endpoint_set_overflow(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                      uint8_t policy, iocomm_error* err);
 ```
@@ -1261,8 +1276,9 @@ int32_t iocomm_endpoint_set_overflow(iocomm_runtime_t rt, iocomm_endpoint_t ep,
 >
 > **心跳的背压**：对端不读时心跳**最多缓存 1 条**（只保留最新序号），覆盖旧的——心跳是「最新状态」，
 > 丢旧的没有语义损失。连续 `heartbeat_miss_limit` 次**发送失败**只计数、**不单独判死**——
-> `Lively` 的唯一判据是「连续 `heartbeat_miss_limit` 次**未收到**对端心跳」（见架构 §6.2），
-> 发送失败会自然导致对端收不到、进而触发该判据。两者不要混用。
+> `Lively` 的唯一判据是「判定窗口内发出的 `hb_seq` 没有被 `HEARTBEAT_ACK` 回填」（见架构 §6.2；
+> 即**双向确认**：只看「有没有收到对端心跳」会漏掉单向故障），发送失败会自然导致对端收不到、
+> 进而触发该判据。两者不要混用。
 > **计数口径**：心跳**计入** `stats.bytes_sent` / `bytes_received`，**不计入** `messages_sent` / `messages_received`。
 >
 > **`BLOCK` 只在同步发送的调用者线程上真阻塞**（最多到发送的 `timeout_ms`，超时返回 `ICOMM_ERR_TIMEOUT`，见下方 §6.2b）。

@@ -81,6 +81,16 @@ Server 2016 = build 14393。以下特性在它上面**不可用**：
 > → mio 方案为**主路径**；自研仅作兜底，其工作量已单列为 [架构 §10.4](architecture.md) 的「合计（自研命名管道）」。
 >
 > 若在 S1 Spike 中证明该路径成本过高，**fallback 是 loopback TCP**（功能等价、延迟更高约 2×）。
+>
+> ⚠️ **`mio::windows::NamedPipe` 的实例限制（2026-11-24 核实，B4）**：该类型在 `mio` 0.8.x 与 1.x 的 `NamedPipe::new`
+> 里把 `CreateNamedPipeW` 的 `dwOpenMode` 写死为 `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED`
+> （v0.8.11 / v1.0.4 `src/sys/windows/named_pipe.rs` 逐版本核对；全文件仅此一处 `CreateNamedPipeW` 调用）。
+> `FILE_FLAG_FIRST_PIPE_INSTANCE` 使**同名管道的第二个实例创建失败**（`ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY`），
+> 而客户端的 `FromRawHandle` 需要调用方**自己**用 `CreateFileW` / `ConnectNamedPipe` 拿句柄——
+> 即 **mio 只提供「单服务端实例」**。本库的「一个端点接受多个客户端」有两个可行解法：
+> ① 每个接受的连接**各自一个唯一管道名**（服务端与客户端都必须由库生成名字并通过发现 / 节点表交换，等于是自定义连接协商）；
+> ② 若实现必须共享单一名字，则**自研 `win_pipe`**（§2.3 备选路径）。
+> 两者都超出「2–5 人日」的 mio 直用假设，故 **S2 的「≥2 并发客户端」判据不过时，该模块按架构 §10.4 的「自研命名管道」区间（10–18 人日）估算**；**S2 判据必须包含「同一端点 ≥2 个并发客户端」**（否则单客户端收发的成功会掩盖这个问题）。
 
 ---
 

@@ -104,7 +104,7 @@ poll（任意线程，同一 monitor 串行）→ 取记录 → 调用方消费
 > |---|---|
 > | 一个 Runtime 用几个线程？ | owned：**1**；manual：**0**（由调用方线程驱动） |
 > | 一个线程能驱动几个 Runtime？ | **任意多个**——manual 模式下在同一个循环里依次 `run_once(rt_a)` / `run_once(rt_b)` 是合法形态 |
-> | 一个进程能有几个 Runtime？ | **任意多个**（AC-80 就是同进程两个 Runtime）。**Runtime 不占 `max_handles` 名额**（它是句柄表的主人），库对 Runtime 个数不设上限 |
+> | 一个进程能有几个 Runtime？ | **至多 255 个存活**（句柄编码的 8 位 Runtime 标签，见 §5.1；超出时 `runtime_create` 返回 `RESOURCE_EXHAUSTED`，2026-11-24 裁决 N-68——此前「不设上限」的表述随编码落地一并作废）。**Runtime 不占 `max_handles` 名额**（它是句柄表的主人） |
 >
 > 推论：**所有 per-Runtime 的资源上限（`max_handles` / `monitor_budget_bytes` / 队列预算）都会随 Runtime 个数叠加**，
 > 库不做跨 Runtime 协调（见 C ABI §6.0）。部署侧核算进程内存时用
@@ -201,18 +201,30 @@ mio::Poll
 
 ## 5. 核心数据结构
 
-### 5.1 句柄表（索引 + 代际）
+### 5.1 句柄表（Runtime 标签 + 代际 + 索引）
 
 ```
 Handle = u64
-  ├─ 低 32 位：索引（从 1 起，0 保留为无效句柄）
-  └─ 高 32 位：代际（从 1 起，0 保留）
+  ├─ 高 32 位：代际（从 1 起，0 保留）
+  ├─ 中  8 位：Runtime 标签（从 1 起，0 保留；每进程至多 255 个 Runtime）
+  └─ 低 24 位：索引（从 1 起，0 保留为无效句柄）
 ```
 
-- 创建：索引从 1 分配、代际从 1 开始。**第一个合法句柄是 `(1<<32)|1`，绝不为 0。**
+- **Runtime 标签（2026-11-24 裁决，N-68）**：每个 Runtime 在 `runtime_create` 时从**进程级原子计数器**取一个标签，
+  同一时刻**存活 Runtime 两两不同**；销毁时归还、可被后续 Runtime 复用。
+  它的唯一职责是让**跨 Runtime 的句柄误用变成确定性错误**：`A 的句柄` 传给以 `B` 为 `rt` 的调用，
+  标签比较失败 → `STALE_HANDLE`。没有它时，两个 Runtime 都从 `(1,1)` 起编号，
+  A 的句柄在 B 上会**静默命中同号对象**（发错端点、拆掉别人的连接），既不报错也不是 UB（FR-1.6 的洞）。
+  - **上限 255 个存活 Runtime/进程**：超出 → `runtime_create` 返回 `RESOURCE_EXHAUSTED`。
+    这与此前「库对 Runtime 个数不设上限」的表述冲突，**以本条为准**；255 相对工业部署（个位数 Runtime）余量充足，
+    换来的是**无需进程级全局表**——查找只多一条掩码比较，Runtime 创建时多一次原子自增。
+  - **标签 ≠ 身份**：销毁后复用意味着同一标签可先后属于两个 Runtime。跨 Runtime 误用的防护依赖
+    「**同一时刻**两个存活 Runtime 标签不同」——一次调用期间源 Runtime 与目标 Runtime 都活着，故成立。
+- 创建：索引从 1 分配、代际从 1 开始。**第一个合法句柄是 `(1<<32)|(1<<24)|1`，绝不为 0。**
 - 销毁：`generation += 1`，对象释放。
-- 查找：**先校验句柄种类**，再比对代际；任一不符 → `STALE_HANDLE`。
-  > 六类对象（Runtime / endpoint / conn / subscription / snapshot / monitor）共用同一张表——其中 **Runtime 是表的主人，不占 `max_handles`**；计入名额的是**五类对象句柄**（endpoint / conn / subscription / snapshot / monitor）。**种类是句柄的一部分**：把 `conn` 句柄传给 `endpoint_*` 函数会被拒绝，而不是被当成同号对象误用。**审计没有句柄**（回调 sink）。
+- 查找：**先校验句柄种类** → **再比对 Runtime 标签**（不等即 `STALE_HANDLE`）→ 最后比对代际；任一不符 → `STALE_HANDLE`。
+  > 六类对象（Runtime / endpoint / conn / subscription / snapshot / monitor）共用同一张表——其中 **Runtime 是表的主人，不占 `max_handles`**；计入名额的是**五类对象句柄**（endpoint / conn / subscription / snapshot / monitor）。**种类与 Runtime 标签都是句柄的一部分**：把 `conn` 句柄传给 `endpoint_*` 函数、或把 A 的句柄传给 B，都会被拒绝（`STALE_HANDLE`），而不是被当成同号对象误用。**审计没有句柄**（回调 sink）。
+- **`max_handles` 的取值空间**：索引 24 位 → 单 Runtime 至多 `2^24-1 = 16777215` 个对象句柄；`max_handles` 超过该值 → `runtime_create` 返回 `INVALID_ARGUMENT`（C ABI §6.0）。默认 4096 远在范围内。
 - **绝不传裸指针**，跨 FFI 只传 `u64`。
 
 > 槽位记录 `{kind, generation, object}`；`kind` 区分 Runtime / endpoint / conn / subscription / snapshot / **monitor**。C ABI 中**不出现 `void*` 型的不透明对象**。
@@ -222,7 +234,7 @@ Handle = u64
     销毁时槽位**标记为空闲并可复用**，但已分配的表容量**不收缩**——收缩会让「高频创建—销毁」的
     场景反复分配，属无收益的抖动；
   - 理由：`max_handles` 默认 4096，按槽位 ~24 B 估算预分配约 96 KiB/Runtime。
-    单看不大，但 Runtime 数可任意多（[C ABI §6.0](api/c-abi.md)），且绝大多数部署远用不到 4096——
+    单看不大，但 Runtime 数可有多个（上限 255，见 §5.1），且绝大多数部署远用不到 4096——
     按需增长让「3 个小 Runtime」的实际占用是**几个槽位**而不是 3 × 96 KiB；
   - **`max_handles` 因此是「准入上限」而非「内存预留」**，与 `monitor_budget_bytes` / `queue_total_bytes`
     的「记账上限」同一口径；
@@ -462,7 +474,7 @@ Message {
 - 心跳带**序号 + 时间戳 + 双向确认**（消除单向故障盲区）。
 - **默认值（唯一权威）**：`heartbeat_ms = 2000`、`heartbeat_miss_limit = 3`。两个字段都可配
   （`tune_config` 热更新），但**默认即 3**，不是「≥ 3」的下界。
-- 判定：连续 `heartbeat_miss_limit` 次未收到对端心跳 → `Lively = False`；默认 3 次（= 6 s）。
+- **判定（双向确认，2026-11-24 明确）**：判定窗口 = `heartbeat_ms × max(heartbeat_miss_limit, 1)`；**窗口内发出的每个 `hb_seq` 都没有收到回填它的 `HEARTBEAT_ACK`** → `Lively = False`；默认 3 次（= 6 s）。这同时覆盖「对端心跳到不了我」与「对端心跳到了、但我发的它收不到，ACK 回不来」——后一种单向故障下「收到过 `HEARTBEAT`」只证明半条链路，以它为判据会把故障连接误判为健康（[线格式 §4](api/wire-format.md)：「只收到 `HEARTBEAT` 而从未收到回填了自己序号的 `HEARTBEAT_ACK`，判为单向故障」）。**回填旧序号的 ACK 不续命**：回填值必须落在窗口内发出的 `hb_seq` 之中（ACK 晚一拍属正常，`hb_ack` 回填的是对端最近一次 `hb_seq`）。验收：**AC-123**（休眠恢复）与 **AC-132**（单向故障）。
 - 重连：**Full jitter 退避**（`random(0, min(cap, base*2^n))`），cap 10–30s。
 - **② 只适用于 tcp / unix / pipe**（2026-11-11，D-5 / N-58）：**inproc 不发心跳**——它是线格式帧，inproc 不走线格式（[线格式 §7](api/wire-format.md)）。inproc 的判据不是「离得近」，而是「**对端异常能不能被直接告知**」：能（→ 断开走直接通知），但对端**卡死**时不能——那一半改由**发送方发送队列**承载（接收方不消费 → 接收队列满 → `write` 返回 `WouldBlock` → 发送队列堆积 → 按端点策略处理并计 `queue_dropped`），**与 tcp 共用同一段「写不动回 `WouldBlock`」的代码**。缓冲未满前**无信号**，与 tcp 相同（见 §5.2b 注与 [FR-3.11](requirements.md)）。
 
@@ -724,11 +736,11 @@ enum ErrorCode {
 | # | 里程碑 | 产出 | 验收 |
 |---|---|---|---|
 | **M0** | 骨架 | C ABI 头（C99 可编译）+ crate 划分 + CI 三平台构建 | AC-P1 / AC-P5 / AC-18 / AC-24 / AC-35 / AC-95 |
-| **M1** | inproc 闭环 | 句柄表（代际）+ Runtime + 端点/连接模型 + **跨进程名字表（§6.4）** + **端点名格式/长度校验（§c-abi 5.1a）** + **手动驱动语义（`run_once` / `run_for`）** + `inproc` 传输（FR-3.5–3.12） | AC-4 / AC-11 / AC-25 / AC-32 / AC-33 / AC-36 / AC-40 / AC-80 / AC-81 / AC-82 / AC-83 / AC-84 / AC-89 / AC-100 / AC-102 / **AC-108** / **AC-109** / **AC-111** / **AC-114** / **AC-115** / **AC-116** / **AC-120** |
+| **M1** | inproc 闭环 | 句柄表（**Runtime 标签 + 代际 + 索引**，§5.1）+ Runtime + 端点/连接模型 + **跨进程名字表（§6.4）** + **端点名格式/长度校验（§c-abi 5.1a）** + **手动驱动语义（`run_once` / `run_for`）** + `inproc` 传输（FR-3.5–3.12） | AC-4 / AC-11 / AC-25 / AC-32 / AC-33 / AC-36 / AC-40 / AC-80 / AC-81 / AC-82 / AC-83 / AC-84 / AC-89 / AC-100 / AC-102 / **AC-108** / **AC-109** / **AC-111** / **AC-114** / **AC-115** / **AC-116** / **AC-120** / **AC-129** |
 | **M2** | TCP + 双向 | tcp 传输 + accept + connect + send/recv/subscribe + 异步排队超时 + **[线格式](api/wire-format.md)（HELLO 握手 · ERROR 帧 · 尺寸协商）** + **端点级套接字参数（`TCP_NODELAY` / backlog）** | AC-1 / AC-2 / AC-10 / AC-29 / AC-30 / AC-31 / AC-33b / **AC-33c** / AC-39 / AC-73 / AC-74 / AC-75 / AC-76 / AC-77 / AC-78 / AC-90 / AC-92 / AC-99 / AC-103 / AC-104 / **AC-106** / **AC-110** / **AC-112** / **AC-113** / **AC-117 / AC-118 / AC-119** / **AC-122** |
-| **M3** | 状态与监控 | 心跳 + 条件集 + 指标 + 诊断（JSON 结构见 AC-94）+ **消息监控（信封级）** + **自动重连语义** | AC-3 / AC-5 / AC-6 / AC-12 / AC-13 / AC-15 / AC-20 / AC-27 / AC-28 / AC-37 / AC-41 / AC-42 / AC-43 / AC-44 / AC-45 / AC-53 / AC-55 / AC-57 / AC-59 / AC-64 / AC-68 / AC-71 / AC-72 / AC-86 / AC-91 / AC-94 / AC-101 / **AC-105** / **AC-121** / **AC-123** / **AC-124** / **AC-125** / **AC-126** |
-| **M4** | 发现 | 组播 + 单播 seed + 节点身份 + 阶段二端点能力 + **[发现线格式](api/wire-format.md#8-发现报文阶段一--阶段二)** + **`connect_node` 地址解析** | AC-7 / AC-9 / AC-14 / AC-16 / AC-21 / AC-22 / AC-23 / AC-34 / AC-38 / AC-79 / AC-85 / AC-87 / AC-93 / **AC-107** |
-| **M5** | 本机 IPC | Linux unix socket + Windows 命名管道 | AC-P3 / AC-8 / AC-17 / AC-19 / AC-26 / AC-88 / **AC-33d** |
+| **M3** | 状态与监控 | 心跳 + 条件集 + 指标 + 诊断（JSON 结构见 AC-94）+ **消息监控（信封级）** + **自动重连语义** | AC-3 / AC-5 / AC-6 / AC-12 / AC-13 / AC-15 / AC-20 / AC-27 / AC-28 / AC-37 / AC-41 / AC-42 / AC-43 / AC-44 / AC-45 / AC-53 / AC-55 / AC-57 / AC-59 / AC-64 / AC-68 / AC-71 / AC-72 / AC-86 / AC-91 / AC-94 / AC-101 / **AC-105** / **AC-121** / **AC-123** / **AC-124** / **AC-125** / **AC-126** / **AC-132** |
+| **M4** | 发现 | 组播 + 单播 seed + 节点身份 + 阶段二端点能力 + **[发现线格式](api/wire-format.md#8-发现报文阶段一--阶段二)** + **`connect_node` 地址解析** | AC-7 / AC-9 / AC-14 / AC-16 / AC-21 / AC-22 / AC-23 / AC-34 / AC-38 / AC-79 / AC-85 / AC-87 / AC-93 / **AC-107** / **AC-131** |
+| **M5** | 本机 IPC | Linux unix socket + Windows 命名管道 | AC-P3 / AC-8 / AC-17 / AC-19 / AC-26 / AC-88 / **AC-33d** / **AC-130** |
 | **M6** | 平台与加固 | 麒麟/UOS 实机 + glibc 2.17 基线 + soak | AC-P1 / AC-P2 / AC-P3 / AC-P4 / AC-P5 / AC-E1 / AC-E2 / AC-E3 / AC-E4 / AC-E5 / AC-E6 |
 | **M7** | **v1.1** 载荷捕获与审计 | arena / 限速 / 双 TTL / dump / 审计 sink 回调（`audit_fn`）/ SLOW / **UDP 传输** / 错误环（FR-5.5b）/ `process_epoch`（FR-9.3） | AC-46 / AC-47 / AC-48 / AC-49 / AC-50 / AC-51 / AC-52 / AC-54 / AC-56 / AC-60 / AC-61 / AC-62 / AC-63 / AC-65 / AC-67 / AC-69 / AC-58 / AC-70 / AC-71b / AC-96 / AC-97 / AC-98 |
 
@@ -749,7 +761,7 @@ M0 ──► M1 ──► M2 ──┬──► M3
 | Spike | 目的 | 判据 | 失败则 |
 |---|---|---|---|
 | **S1 工具链** | x86_64 / aarch64 / WS2016 上编出 C ABI 的 staticlib + cdylib | 三平台跑通最小 TCP echo | 重评语言（ADR-001 翻转条件） |
-| **S2 Windows 命名管道** | 验证 `mio::windows::NamedPipe` 可用性（**首选**）或自研 overlapped IO（备选） | 能完成 pipe 收发并接入同一 loop | 回退 loopback TCP（约 2× 延迟） |
+| **S2 Windows 命名管道** | 验证 `mio::windows::NamedPipe` 可用性（**首选**）或自研 overlapped IO（备选） | ① 能完成 pipe 收发并接入同一 loop；② **同一端点上 ≥2 个并发客户端**（`mio` 的 `NamedPipe::new` 写死 `FILE_FLAG_FIRST_PIPE_INSTANCE`，单实例名放不下第二个客户端——**②不过即判 mio 不可直接使用**，见[平台支持 §2.3](platform-support.md)） | 若①通过②不过：按「每连接唯一管道名 + 名字交换」或自研方案重估；两者均不可行才回退 loopback TCP（约 2× 延迟） |
 | **S3 发现** | 组播/多网卡/单播兜底 | 1 s 内发现、无假阳性、切网卡能恢复 | 单播 seed 成为默认路径 |
 
 ### 10.4 工作量估算（人日，1 名熟悉 Rust 的工程师）
@@ -779,3 +791,6 @@ M0 ──► M1 ──► M2 ──┬──► M3
 | **小计：v1（自研命名管道）** | **116–186** | |
 
 > 估算为**工程判断**，非实测。S1/S2 Spike 完成后应据此修正。
+> **2026-11-24 已计入一项结构调整（S2 前置证据，不改变区间）：** `mio` 的 `NamedPipe::new` 写死 `FILE_FLAG_FIRST_PIPE_INSTANCE`，
+> 无法直接用单个管道名服务多个客户端（[平台支持 §2.3](platform-support.md)）。若 S2 的「≥2 并发客户端」判据不过，
+> 本表的「自研命名管道」区间（10–18 人日）即为该模块的落点；无需另设新行。

@@ -142,6 +142,10 @@ payload 固定 6 B：`reason(u16)` + `reserved(u16)` + `detail(u32)`。
 
 双向确认靠 `hb_ack` 回填实现：只收到 `HEARTBEAT` 而从未收到回填了自己序号的 `HEARTBEAT_ACK`，判为单向故障。
 
+**判定口径（与架构 §6.2 同一权威）**：判定窗口 = `heartbeat_ms × max(heartbeat_miss_limit, 1)`；窗口内发出的每个
+`hb_seq` **都没有**被 `HEARTBEAT_ACK` 回填 → `Lively = False`。回填**旧序号**（窗口外）的 ACK 不续命；
+ACK 晚一拍属正常（`hb_ack` 回填对端最近一次 `hb_seq`）。单凭「收到了对端 `HEARTBEAT`」不能证明链路双向可用。
+
 ---
 
 ## 5. HELLO 的 payload
@@ -403,7 +407,7 @@ payload 固定 6 B：`reason(u16)` + `reserved(u16)` + `detail(u32)`。
 **Windows 上的绑定机制（与 Linux 一致，无需额外开关）**：
 
 - **组播接收**：所有 Runtime 加入同一组播组、绑同一端口（`23100`），由内核按组播语义复制——Windows 同样成立。
-  **组播 socket 只收不发**（`BEACON` 从单播 socket 发出，见 §8 规则 8与「发送源与可寻址端口」段）。
+  **组播 socket 只收不发**（`BEACON` 从单播 socket 发出，见 §8 规则 8 与「发送源与可寻址端口」段）。
 - **单播接收**：完全靠 **`23101..23200` 端口区间**，每个 Runtime 绑不同端口；**不依赖 `SO_REUSEPORT`**（Windows 没有该选项）。
 - **单播 socket 不设 `SO_REUSEADDR`** 在 Windows 上**不是可选项而是必须**：Windows 的 `SO_REUSEADDR` 会抢占端口，正是 §8.1 要避免的局面（对照见 [平台支持](../platform-support.md) 的套接字差异表）。
 
