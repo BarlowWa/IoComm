@@ -1052,7 +1052,9 @@ int32_t iocomm_conn_abort(iocomm_runtime_t rt, iocomm_conn_t conn,
 int32_t iocomm_conn_status(iocomm_runtime_t rt, iocomm_conn_t conn,
                            iocomm_peer_status* out, iocomm_error* err);
 
-/* 枚举当前存活连接（可选：按端点过滤，ep=0 表示全部） */
+/* 枚举当前存活连接（可选：按端点过滤，ep=0 表示全部）。
+ * **仅能由 loop 线程调用**（架构 §3.3；owned 模式下应用线程调用属 UB）——
+ * 任意线程要枚举连接请用 `iocomm_diagnostic_dump`（§8）。 */
 uint32_t iocomm_conn_count(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                            iocomm_error* err);  /* 出错返回 0 并置 err */
 int32_t  iocomm_conn_get  (iocomm_runtime_t rt, iocomm_endpoint_t ep,
@@ -1172,7 +1174,7 @@ int32_t  iocomm_conn_get  (iocomm_runtime_t rt, iocomm_endpoint_t ep,
 - **交付时句柄表已满（2026-11-04 定，N-19）**：双向 HELLO 已完成、但 `accept` 需要新 conn 句柄而句柄表已满时：
   **不交付、不触发 `accept` 回调、立即 FIN 关闭该连接**（不留内部会话，避免长期占 fd），并写 `log_fn` 的 **ERROR**（含端点名与对端地址）。
   与握手表满同口径——**不**计入 `protocol_errors` / `queue_dropped`。选择关闭而不是「排队等句柄」的理由：排队会无限期占用一条已可用的 socket，且在内存压力下（表满往往正是内存/资源紧张）把问题放大。
-  **调用方如何自查容量**：`iocomm_conn_count(rt, 0)` 是**实时存活连接数**（含 `ep_owner == 0` 的连接），可以直接读；但**五类对象句柄合计（Runtime 不占）的占用没有公开计数**——调用方须据 `max_handles` 与自己创建的端点 / 订阅 / 快照 / 监控者数量自行估算。两者之差（如"连接数远小于 `max_handles` 却仍被拒"）说明名额被非连接类句柄占住。验收：**AC-113**。
+  **调用方如何自查容量**：`iocomm_conn_count(rt, 0)` 返回**实时存活连接数**（含 `ep_owner == 0` 的连接），但**仅限 loop 线程调用**（架构 §3.3 线程安全契约；owned 模式下应用线程调用属 UB，见 §5.2 函数原型注释与 §8 dump 注释）——应用线程要数连接请用 `iocomm_diagnostic_dump` 的 `"connections"` 数组；**五类对象句柄合计（Runtime 不占）的占用没有公开计数**——调用方须据 `max_handles` 与自己创建的端点 / 订阅 / 快照 / 监控者数量自行估算。两者之差（如"连接数远小于 `max_handles` 却仍被拒"）说明名额被非连接类句柄占住。验收：**AC-113**。
 - **每个 Runtime 有独立的句柄表与计数**（AC-80 允许多个 Runtime 并存）。
 
 - **Runtime 是「资源隔离的单位」，不是「线程单位」（2026-11-18 澄清，N-64）**：

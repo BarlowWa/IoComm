@@ -12,7 +12,7 @@
 |---|---|---|---|
 | **x86_64 Linux** | `x86_64-unknown-linux-gnu` | **Tier 1** | kernel 3.2+ / glibc 2.17+ |
 | **ARM64 Linux** | `aarch64-unknown-linux-gnu` | **Tier 1** | kernel 4.1+ / glibc 2.17+ |
-| **x86_64 Windows** | `x86_64-pc-windows-msvc` | **Tier 1** | Windows 10+ / Server 2016+ |
+| **x86_64 Windows** | `x86_64-pc-windows-msvc` | **Tier 1** | **Server 2016 / 2019 / 2022 为发版门槛**；客户端 Windows 10 1709+ / 11 为 best-effort（不验收）。Windows 10 1607 / 1703 与 Server 2016 缺 `TCP_KEEPIDLE`，见 §2.1 |
 | ARM64 Windows | `aarch64-pc-windows-msvc` | —（不在产品范围） | 工具链可构建，但不承诺、不验收 |
 
 ### 1.2 操作系统
