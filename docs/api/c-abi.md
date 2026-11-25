@@ -78,7 +78,7 @@ typedef struct iocomm_abi_header {
 } iocomm_abi_header;
 ```
 
-> **首字段规则的例外**：`iocomm_error` 与 `iocomm_message` 是**库写、调用方读**的输出结构体，用裸 `uint32_t size` 开头即可。
+> **首字段规则的例外**：**库写、调用方读**的输出结构体用裸 `uint32_t size` 开头即可（输入结构体必须用 `iocomm_abi_header`）。**3 个不带 `size`**（不是「例外于本规则」，而是**没有**该字段）：`iocomm_node_info`（首字段 `node_id`）、`iocomm_endpoint_info`（首字段 `name`）、`iocomm_discovery_event`（首字段 `kind`）。三者的出现位置：`node_info` / `endpoint_info` 在**发现快照数组**里，`node_info` **另以 `discovery_event.node` 的形式出现在回调里**；`discovery_event` 只在回调期间可见；三者都不单独做版本协商。**冻结清单是 10 个**（见下方末注），其中**以 `size` 开头 7 个、不带 `size` 3 个**——`iocomm_error` 虽以 `size` 开头（故 `size` 开头的输出结构体共 8 个），但**不在冻结清单内**（AC-127③ 豁免），不要把它数进 10（2026-11-24 补全，同日经两轮审查订正计数，mi1）。
 > **调用方无需预置 `size`**——库无条件写完整结构体（见 §3.1）。该例外**仅限输出方向**；输入结构体必须用 `iocomm_abi_header`。
 >
 > **输出结构体一律冻结（2026-11-20 裁决，N-66 / B1·B2）**：**库写、调用方读**方向的结构体，
@@ -141,7 +141,9 @@ typedef struct iocomm_error {
 
 #define ICOMM_ERROR_INIT { 0, 0, {0} }   /* 全部置零即可；size 由库写 */
 
-const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
+const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free。
+                                              * 未知 / 未定义的 code → 返回非 NULL 的静态串（如 "unknown error code"），
+                                              * **绝不返回 NULL**（调用方无需判空；2026-11-24 补，mi5） */
 ```
 
 **规则**：
@@ -166,8 +168,9 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
 > 那会给全库开一个先例，并迫使调用方同时检查返回值与 `err.code` 才能区分「真超时」与「路由在别处」。
 > **现口径**：该情形返回 **`ICOMM_ERR_INVALID_STATE`**（与 §6.4「先 subscribe 再 recv」同码，`err` 照常填充），见 §5.2 与矩阵 `iocomm_conn_recv` 行。
 
-> **`size` 字段在全部输出结构体上都不做协商**：它们都是库写、调用方读（§2 首字段规则的例外），
-> 且布局冻结（§2 末注）。调用方**不必**预置 `size`；库无条件写完整结构体。
+> **凡带 `size` 的输出结构体都不做尺寸协商**：它们是库写、调用方读（§2 首字段规则的例外），
+> 且（在冻结清单内的）布局冻结（§2 末注）。调用方**不必**预置 `size`；库无条件写完整结构体。
+> **不带 `size` 的三个**（`node_info` / `endpoint_info` / `discovery_event`，见 §2）不存在协商问题。
 > 因为布局不增长，`size` 只是信息性字段——调用方不得据此推断「库版本更新 ⇒ 有更多字段可读」。
 
 ### 3.2 错误码集合的书写规则
@@ -215,10 +218,11 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
 | `iocomm_conn_condition_subscribe` / `iocomm_endpoint_condition_subscribe` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `INVALID_STATE`**——状态订阅与消息接收是两条独立的通道，不受 §6.4 的 `subscribe` / `recv` 二选一约束 |
 | `iocomm_unsubscribe` / `iocomm_conn_close_graceful` | `STALE_HANDLE`、`INVALID_STATE`、`WOULD_DEADLOCK`（loop 线程；`unsubscribe` 本订阅回调内除外）、`TIMEOUT`、`INTERNAL` |
 | `iocomm_conn_retain` | `STALE_HANDLE`、`INTERNAL`。**任意线程可调**（含 loop 线程与 accept 回调内）——它只改所有权表，不等待、不投递、不阻塞，因此**没有 `WOULD_DEADLOCK`、没有 `TIMEOUT`**（2026-11-05，N-36：此前与 `unsubscribe` 同行的写法会使 AC-29 / AC-40 的用法直接失败） |
-| `iocomm_connect` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`NOT_SUPPORTED`、`TIMEOUT`、`DISCONNECTED`、`NO_RECEIVER`、`WOULD_DEADLOCK`、`RESOURCE_EXHAUSTED`、`INTERNAL` |
+| `iocomm_connect`（**点对点**） | `STALE_HANDLE`、`INVALID_ARGUMENT`、`NOT_SUPPORTED`、`TIMEOUT`、`DISCONNECTED`、`WOULD_DEADLOCK`、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `NO_RECEIVER`**——它是点对点建连，不存在「无接收者」（2026-11-24，mi3） |
 | `iocomm_connect_node` | 同 `iocomm_connect`，另加 `NOT_FOUND`（节点或端点成员不在发现表中，见 §5.2a） |
 | `iocomm_connect_async` / `iocomm_connect_node_async` | 同步返回：`STALE_HANDLE`、`INVALID_ARGUMENT`、`NOT_SUPPORTED`、`NOT_FOUND`（仅 `connect_node_async`，见 §5.2a）、`WOULD_DEADLOCK`、`RESOURCE_EXHAUSTED`、`INTERNAL`；其余结果走 `on_done` |
-| `iocomm_conn_send` / `iocomm_endpoint_send` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`、`TOO_LARGE`、`NO_RECEIVER`、`WOULD_BLOCK`、`DISCONNECTED`、`TIMEOUT`、`WOULD_DEADLOCK`、`CLOSED`、`INTERNAL` |
+| `iocomm_conn_send`（**点对点**） | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`、`TOO_LARGE`、`WOULD_BLOCK`、`DISCONNECTED`、`TIMEOUT`、`WOULD_DEADLOCK`、`CLOSED`、`INTERNAL`。**无 `NO_RECEIVER`**（点对点，同上） |
+| `iocomm_endpoint_send`（**扇出**） | 同上，另加 `NO_RECEIVER`（该端点当前无成员连接，见 §6.1） |
 | `iocomm_conn_send_async` / `iocomm_endpoint_send_async` | 同步返回：`STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`、`TOO_LARGE`、`WOULD_DEADLOCK`、`CLOSED`、`RESOURCE_EXHAUSTED`（`op_id` 空间耗尽，见 §6.2）、`INTERNAL`；其余走 `on_done` |
 | `iocomm_send_cancel` | `STALE_HANDLE`、`NOT_FOUND`（op 已完成）、`INVALID_ARGUMENT`、`INTERNAL` |
 | `iocomm_endpoint_recv` / `iocomm_conn_recv` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（已 subscribe；**`conn_recv` 另有「该连接已由端点级订阅 / 拉取持有」——此时路由在端点队列，且该情形 `err` 照常填充**，见 §6.4）、**`DISCONNECTED`（仅 `conn_recv` 的返回码，且仅 inproc 排空窗口：连接已断开且可交付残留已取空——先取空、再报此码，2026-11-13；tcp 上 `conn_recv` 不返回它，重连期间句柄有效、`conn_recv` 按 FIFO 正常返回；与 `on_done(DISCONNECTED)` 是不同通道，后者见 §5.2 取消表）**、`TIMEOUT`、`WOULD_DEADLOCK`、`CLOSED`、`INTERNAL` |
@@ -244,6 +248,10 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
   签名中都没有 `iocomm_error*`，失败只以返回值体现。见 §3.2.1 对应行的「无错误通道」标注）。
   AC-95 的检查范围**排除这九个函数**（见 requirements.md AC-95 正文）。
 - 通用的「句柄无效」路径（`ICOMM_ERR_STALE_HANDLE`）与「参数为 NULL / 0」（`ICOMM_ERR_INVALID_ARGUMENT`）对**所有**接受句柄的函数默认成立，可在注释中统一省略，由本节兜底。
+- **回调函数指针为 NULL**（2026-11-24 补，mi12）：**注册类入口**（`iocomm_subscribe` / `iocomm_conn_subscribe` / `iocomm_endpoint_accept` / `iocomm_conn_condition_subscribe` / `iocomm_endpoint_condition_subscribe` / `iocomm_discovery_start` 的 `fn`）传 `NULL` → `INVALID_ARGUMENT`，**不**做「静默退化为无回调」。
+  唯一的例外是 `audit_fn == NULL`（创建期参数，表示不注册审计，见 §9.6）。
+  同理，**异步入口的 `on_done == NULL`**（`conn_send_async` / `endpoint_send_async` / `connect_async` / `connect_node_async`）
+  也 → `INVALID_ARGUMENT`——否则操作已登记却没有任何完成通知，违反「`on_done` 恰好一次」。
 
 ### 3.3 枚举与配置值的合法性
 
@@ -261,7 +269,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free */
 | 方向 | 规则 |
 |---|---|
 | **调用方 → 库**（输入结构体） | `hdr.size < offsetof(末个必填字段)+sizeof` → `ICOMM_ERR_INVALID_ARGUMENT`；`hdr.size` 大于本端 `sizeof` 时**只读本端已知的前缀**，忽略尾部 |
-| **库 → 调用方**（输出结构体，裸 `size` 开头） | 库写入 `sizeof(本端结构体)`——即**本版本冻结布局**的唯一尺寸；调用方按此值判断可读字段（它**不用于版本判断**，因为输出结构体布局冻结，见 §2 末注） |
+| **库 → 调用方**（带 `size` 的输出结构体） | 库写入 `sizeof(本端结构体)`——即**本版本冻结布局**的唯一尺寸；调用方按此值判断可读字段（它**不用于版本判断**，因为输出结构体布局冻结，见 §2 末注） |
 | `hdr.abi_major != ICOMM_ABI_MAJOR` | `ICOMM_ERR_NOT_SUPPORTED`（不做尽力兼容） |
 | `(hdr.features_required & ~支持的位) != 0` | `ICOMM_ERR_NOT_SUPPORTED`，`message` 列出缺失位的十六进制掩码 |
 
@@ -546,6 +554,13 @@ int32_t iocomm_runtime_node_name(iocomm_runtime_t rt, char* buf, uint64_t buf_le
 
 const char* iocomm_version_string(void);
 const iocomm_abi_header* iocomm_abi_version(void);
+/* 两者均为静态存储期、任意线程可调、不依赖 Runtime 句柄。
+ *   version_string: 纯文本版本串，格式不作契约（供日志 / 现场排查）。
+ *   abi_version:    返回**库自身**的 ABI 头——size = sizeof(iocomm_abi_header)；
+ *                   abi_major / abi_minor = 库实现的版本（不是宿主头文件的 ICOMM_ABI_* 宏）；
+ *                   features = **库侧支持**的能力位，features_required = **库要求宿主**必须懂的能力位；
+ *                   返回值恒非 NULL，不区分成功失败（无错误通道）。
+ *   2026-11-24 补，mi6。 */
 ```
 
 > **manual 模式的硬约束**：手动模式下只有一个线程在驱动 loop。在该线程上调用**阻塞型**同步 API 会返回 `ICOMM_ERR_WOULD_DEADLOCK`（见 §6）。**非阻塞的所有权 / 注册类调用不受此限**——`conn_retain` / `conn_subscribe` / `endpoint_accept` / 两个 `*_condition_subscribe` / `runtime_wakeup` 在该线程上**合法**（见 §3.2.1 矩阵与 §6.4 `@special`）。`runtime_drain` 在 manual 模式下不做阻塞排空。
@@ -619,7 +634,8 @@ typedef struct iocomm_endpoint_config {
     uint16_t listen_backlog;     /* 0 = 默认 **128**；否则为该监听 socket 的 backlog。
                                   * backlog 溢出表现为连接被拒（对端 connect 超时/被拒），本端无计数可观测 */
 
-    /* ── 队列字节预算（2026-11-18 尾部追加，N-63；0 = 用 runtime 值）──
+    /* ── 队列字节预算（2026-11-18 尾部追加，N-63；0 = 用 runtime 值；
+     * **非 0 且 < 1 KiB → INVALID_ARGUMENT**（与 runtime_config 同口径，见 §6.0 / 错误矩阵；2026-11-24 补 mi10）──
      * 覆盖 `runtime_config.queue_budget_bytes`，作用于**该端点的全部队列**
      * （端点发送队列 + 端点接收队列；无主出站连接不受影响，仍用 runtime 值）。
      * **两个方向各算各的**——发送队列与接收队列**各自**受这个上限约束，
@@ -719,7 +735,13 @@ int32_t iocomm_endpoint_name_state(iocomm_runtime_t rt,
  *  - 通配地址原样保留（`0.0.0.0:<实际端口>`）；端口 0 替换为实际分配端口；
  *  - 发现表 `endpoint_info.addr` 上报的是**可拨号通告值**（通配地址已替换为具体地址，见 FR-8.12 与 §5.2a「地址解析」）。
  * 两者用途不同：排障/自检用本函数，`connect_node` 用通告值。
- * **纯出站端点**（`listen_transport` / `listen_addr` 均空，§5.1c 规则 1）没有监听地址 → `INVALID_STATE`。 */
+ * **纯出站端点**（`listen_transport` / `listen_addr` 均空，§5.1c 规则 1）没有监听地址 → `INVALID_STATE`。
+ * **缓冲契约**（下列取值**都是合法入参**，与节点名查询不同——后者的 `buf` / `out_len` 传 NULL 是 `INVALID_ARGUMENT`）：
+ *   - `buf == NULL` 且 `buf_len == 0` → 仅查询所需长度：`*out_len` 写入所需字节数（不含 NUL）、返回 `OK`；
+ *   - `buf` 非 NULL 但 `buf_len < 所需长度 + 1` → `RESOURCE_EXHAUSTED`，`*out_len` **仍写**所需长度（调用方据此扩容重试）；
+ *   - 成功时写入 **NUL 结尾**字符串，`*out_len` = 不含 NUL 的长度；
+ *   - `out_len == NULL` → `INVALID_ARGUMENT`。
+ *   （2026-11-24 补，mi4；「是否允许只查询长度」是本函数与 `runtime_node_name` 的**有意差异**，不是笔误。） */
 int32_t iocomm_endpoint_local_addr(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                    char* buf, uint64_t buf_len,
                                    uint64_t* out_len, iocomm_error* err);
@@ -948,7 +970,7 @@ int32_t iocomm_connect_node_async(iocomm_runtime_t rt,
 - 理由：接收端不知道发送端的监听网卡，只有发送端知道「哪些地址能拨通自己」。在接收端做替换需要猜测源地址并额外记录「信标源 IP」，而 `ENDPOINTS` 是多端点共享一个源地址——发送端替换更简单且唯一。
 
 **失败码汇总**（与 §3.2.1 的 `iocomm_connect_node` 行一致）：节点不存在 / 成员不存在 → `NOT_FOUND`；
-transport 不支持 → `NOT_SUPPORTED`；其余同 `iocomm_connect`（`INVALID_ARGUMENT` / `TIMEOUT` / `DISCONNECTED` / `NO_RECEIVER` / `WOULD_DEADLOCK` / `RESOURCE_EXHAUSTED` / `INTERNAL`）。
+transport 不支持 → `NOT_SUPPORTED`；其余同 `iocomm_connect`（`INVALID_ARGUMENT` / `TIMEOUT` / `DISCONNECTED` / `WOULD_DEADLOCK` / `RESOURCE_EXHAUSTED` / `INTERNAL`）。**无 `NO_RECEIVER`**——与矩阵 §3.2.1 的 `iocomm_connect` 行一致：点对点建连不存在「无接收者」（2026-11-24 订正，消除此处与矩阵的假一致）。
 
 > **异步版的一致性**：`iocomm_connect_node_async` 的同步返回只报「参数/句柄/资源」类错误；
 > `NOT_FOUND` / `NOT_SUPPORTED` 若在**查找阶段**就能判定，走同步返回（不入队）；一旦开始拨号，
@@ -1540,6 +1562,18 @@ void iocomm_message_release(iocomm_message* msg);
 > **按注册顺序各触发一次**。
 >
 > 本节下面的「二选一」**只约束接收对象本身**（同一个端点的推送与拉取、同一条连接的推送与拉取）。
+>
+> **后启用端点级 `subscribe` 时，已被逐连接接管的连接怎么办（2026-11-24 补，mi11）**：
+> 若某些入站连接此前已经由 `conn_subscribe` / `conn_retain` 单独接管（消息走**该连接的**接收队列 / 回调），
+> 之后再对端点调 `iocomm_subscribe(ep)`：
+> - **新接入**的成员连接 → 进端点接收队列（端点级投递生效）；
+> - **已被逐连接接管**的连接 → **保持原路由不变**（已有的 `conn_subscribe` / `conn_retain` 继续生效），
+>   `iocomm_subscribe(ep)` 返回 `ICOMM_OK`；
+> - 若某条已接管连接随后 `unsubscribe` / `conn_destroy` 了它自己的订阅，该连接**不自动**回落到端点级投递——
+>   它在端点视角下仍是「已交付但无消费者」，按「路由在『端点级持有』成立那一刻即定死」处理（见本表下方同名段）。
+> - **不会回落**：被逐连接接管过的连接，**永不**因端点后来启用了端点级投递而改路由，也**不会**因为该连接自己的订阅被释放而"回流"到端点队列——
+>   路由一旦定死就不变；需要该连接改走端点投递，只能在**重新交付**时（即重连产生新连接）才可能发生（2026-11-24 明确，mi11）。
+> 对照：反过来「先端点级后 `conn_subscribe`」返回 `INVALID_STATE`（连接已由端点持有，见矩阵）。
 > 历史注记：矩阵曾把 `endpoint_accept` 与 `iocomm_subscribe` 写在同一条错误码行内，
 > 该写法已废止——`endpoint_accept` 不再返回 `INVALID_STATE`（§3.2.1）。
 
@@ -1944,7 +1978,7 @@ int32_t iocomm_stats_snapshot(iocomm_runtime_t rt, iocomm_stats* out,
  *                        "send_queue_max": <u32>, "queue_budget_bytes": <u64> }, ... ] }
  *
  * **本 dump 是 v1 唯一的「线程安全连接枚举」入口**（2026-11-09，D-2 裁决）：
- *   `conn_count` / `conn_get` 仅限 loop 线程（§3.3、§7），owned 模式下应用线程不可调用；
+ *   `conn_count` / `conn_get` 仅限 loop 线程（**架构 §3.3** 线程安全契约；此处原写的「§3.3、§7」是引用漂移——本文件 §3.3 是「枚举与配置值的合法性」、§3.4 才是结构体尺寸、§7 是发现，均与线程无关，2026-11-24 订正 mi7），owned 模式下应用线程不可调用；
  *   需要从任意线程取「当前全部连接」时，**用本 dump**（`@errors` 见 §3.2.1，线程属性见 §3.2.1）。
  *   逐连接的更细信息（`peer_status` 全部字段）可再对每个 `conn` 调 `iocomm_conn_status`。
  * 不提供 `conn_snapshot_*` 系列的快照句柄 API：业界同族库（libuv / Asio / ZeroMQ /
@@ -2008,6 +2042,8 @@ void    iocomm_free_text(char* text, uint64_t len);
 | `iocomm_mon_record_payload` / 载荷视图 / `retained_*` | **v1.1** |
 | `monitor_dump` 家族 | **v1.1** |
 | `iocomm_mon_record.captured_len` / `flags` 的 `TRUNCATED` / `SAMPLED_OUT` | **v1.1**（v1 恒 0） |
+| `iocomm_monitor_stats.capture_bytes` / `capture_throttled` / `capture_truncated` | **v1.1**（v1 恒 0；载荷捕获整体属 v1.1） |
+| `iocomm_mon_record.lost_count` | **v1**（`kind == LOST` 时的聚合条数；其余 kind 恒 0）——2026-11-24 补，mi9 |
 | `SLOW` 事件（`slow_threshold_ms`） | **v1.1** |
 | `audit_fn` / `iocomm_audit_record` | **v1.1**（v1 走 `log_fn` 的 AUDIT 类别） |
 | `stats.audit_events` | **v1**——计「已写 `log_fn` 的 AUDIT 类别」的事件数；v1.1 起改为计「已送交 `audit_fn`」 |
@@ -2016,6 +2052,10 @@ void    iocomm_free_text(char* text, uint64_t len);
 | `process_epoch`（FR-9.3） | **v1.1**（v1 无此字段） |
 
 > 这张表是**版本归属的唯一权威**；各节里的〔v1.1〕标注若与它冲突，以本表为准。
+>
+> **`INIT` 宏与非 0 默认（2026-11-24 补，mi8）**：`ICOMM_MONITOR_CONFIG_INIT` 给 v1.1 字段填的**并非全零**
+> （`capture_per_mille = 1000`，其余四项为 0）。v1 库**同样忽略**这些字段——「传非 0 视为 0」的规则对 INIT 值一视同仁，
+> 调用方用 INIT 宏后**无需**再手动清零 v1.1 字段。
 
 ### 9.0b 多个监控者的重叠作用域（**唯一口径**）
 
@@ -2129,7 +2169,10 @@ typedef struct iocomm_monitor_config {
     /* 作用域（0 = 全部） */
     iocomm_endpoint_t ep;
     iocomm_conn_t     conn;
-    uint8_t  direction;          /* 0=BOTH 1=IN 2=OUT */
+    uint8_t  direction;          /* **0 = 保持 §1 的「默认」哨兵含义** = BOTH（本字段的默认值）。
+                                  * 1 = IN、2 = OUT；> 2 → INVALID_ARGUMENT（§9.3 校验）。
+                                  * 与 `iocomm_overflow_policy` 「1 起、0 为默认」同构——本字段的默认值**恰好是** BOTH，
+                                  * 因此 0 既不歧义也不需要第二个枚举值（2026-11-24 澄清 mi2） */
     uint8_t  reserved8[7];
 
     /* 环形缓冲 */
