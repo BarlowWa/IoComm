@@ -539,7 +539,7 @@ Message {
 |---|---|
 | **Linux** | 以端点名派生一个**抽象命名空间 socket**（`@iocomm/<hash>`）。bind 成功 = 抢到；`EADDRINUSE` = 他进程持有。本进程自持的名字先查本地表。抽象命名空间**零残留**（进程死亡自动释放） |
 | **Windows** | 默认 `Global\iocomm_<hash>`（`CreateMutexW` + `ERROR_ALREADY_EXISTS`，跨会话可见）；`Global\` 命名空间的 mutex **不需** `SeCreateGlobalPrivilege`（该特权只约束 Global 命名空间的 file mapping / symbolic link，2026-11-23 订正）；创建失败（权限 / 策略异常）时回退 `Local\iocomm_<hash>`（同会话可见，**同机跨会话的端点名唯一性不保证**），并在 `log_fn` 写 WARN。进程退出时内核自动回收句柄 |
-| **本机 IPC（unix/pipe）** | 复用同一套名字锁；实际 socket 文件放 `/run/iocomm/` 或命名管道，不在 `/tmp` |
+| **本机 IPC（unix/pipe）** | 复用同一套名字锁。Unix socket **优先 abstract namespace（`@iocomm/<hash>`，零残留）**；需 pathname 时落**每用户目录** `$XDG_RUNTIME_DIR/iocomm/`（无该变量回退 `$HOME/.iocomm/`），**不用 `/run`**（系统级、需 root、与每用户口径冲突）；Windows 用命名管道。见 [平台支持 §3.2](platform-support.md)（2026-12-01，N-101：与 `platform-support.md` 统一，此前写 `/run/iocomm/` 与 abstract namespace 两处不一） |
 
 **规则**：
 - **所有具名端点都做跨进程唯一性检查**，**与传输后端无关**——inproc 端点同样参与（inproc 的「跨进程隔离」只针对它自己的 `listen_addr`，见 [FR-3.6](requirements.md)）。
@@ -565,7 +565,7 @@ Message {
 | 项 | 规则 |
 |---|---|
 | 目录 | **本机固定的每用户目录**（**不是** `state_dir`）：Linux `$XDG_RUNTIME_DIR/iocomm/local/`，无该变量时 `$HOME/.iocomm/local/`；Windows `%LOCALAPPDATA%\iocomm\local\`。所有 Runtime 共用这一个目录——"互相发现"与"`state_dir` 各自独立"（[§5.1b](#51b-节点身份nodeid) 要求每个 Runtime 用自己的 `state_dir`）本来就不该绑在一起 |
-| 文件名 | `<node_id>-<pid>.bin`（十六进制）。**不用 `process_epoch`**——它是 v1.1 的扩展（FR-9.3），v1 的任何 C 结构体里都没有；`pid` 在进程存活期内唯一，进程退出后的残留由租约清理。**同进程内两个 Runtime 被显式配成同一 `node_id`** 属配置错误，文件名相同 → 后写者覆盖，库不检测（与「跨进程共用 `state_dir`」不同：后者由 §5.1b 的属主标记检出并返回 `CONFLICT`） |
+| 文件名 | `<node_id>-<pid>.bin`（十六进制）。**不用 `process_epoch`**——它是 v1.1 的扩展（FR-9.3），v1 的任何 C 结构体里都没有；`pid` 在进程存活期内唯一，进程退出后的残留由租约清理。**同进程内两个 Runtime 被显式配成同一 `node_id`** 属配置错误：`runtime_create` 时查本进程已存活 Runtime 的 `node_id`，重复 → 返回 **`CONFLICT`**（与「跨进程共用 `state_dir`」由 §5.1b 属主标记检出返回 `CONFLICT` 同一类码；2026-12-01，N-100 由「后写者覆盖、库不检测」改为 fail-fast） |
 | 内容 | **与 `BEACON` 的报文体同构**（[线格式 §8](api/wire-format.md)）：节点自述 TLV（`NODE_ID` / `NODE_NAME` / `WIRE_VERSION` / `LEASE_MS`）+ `ENDPOINTS` 条目（`name` + `transport` + **通告 `addr`**，取值规则与网络发现完全一致，见 [线格式 §8 规则 10](api/wire-format.md)）。**`NODE_NAME` 因此有明确来源**——就是 `runtime_config.node_name`，与组播路径的 `iocomm_node_info.name` 取值规则相同；不引入第二套格式 |
 | 写入 | **整文件重写 + rename 原子替换**（读者永远看不到半个文件）。触发点：端点创建 / 销毁 / 地址变化、以及**每个发现心跳周期**（刷新 mtime） |
 | 读取 | **每个发现心跳周期**扫描目录（不只启动时）：把每个**非本 Runtime** 的单元文件按 `BEACON` 的解析规则组装成**一条 `iocomm_node_info`**（`name` 取 `NODE_NAME` tag，`endpoints` 取 `ENDPOINTS` tag），并入同一节点表（与组播 / seed 的结果走同一条合并路径，`JOINED` / `UPDATED` / `LEFT` 语义不变）。**读取侧三道校验**：① 文件 ≤ `max_message_size`（防损坏或被恶意放大），超限视为无效并删除；② 文件内的 `NODE_ID` 必须与文件名中的 `<node_id>` 一致，不一致视为无效；③ **`NODE_ID` 相同的另一个单元文件**（同进程被配成同一 `node_id`，或显式 `node_id` 重复）→ 只保留 **mtime 较新**的那条，并在 `log_fn` 写一条 WARN（否则 `connect_node` 按 `node_id` 查找会歧义） |

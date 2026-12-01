@@ -121,7 +121,7 @@ readelf --version-info libiocomm.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail 
 
 | 后端 | 说明 |
 |---|---|
-| **Unix domain socket** | 主选。优先 abstract namespace（零残留）；否则 pathname + 互锁文件清理 |
+| **Unix domain socket** | 主选。优先 abstract namespace（`@iocomm/<hash>`，零残留）；需 pathname 时落每用户目录 `$XDG_RUNTIME_DIR/iocomm/`（回退 `$HOME/.iocomm/`，**不用 `/run`**）+ 互锁文件清理。与 [架构 §6.4](architecture.md) 同一口径（2026-12-01，N-101） |
 | loopback TCP | 兜底 |
 
 **残留清理**：AF_UNIX 路径 socket 无 `bind(O_EXCL)`，崩溃后会留下 inode。采用 PostgreSQL 范式：`O_CREAT|O_EXCL` 锁文件串行化 → `unlink` → `bind` → 锁文件内 `kill(pid,0)` 判活。

@@ -48,6 +48,7 @@
 | FR-2.7 | 重复宣告去重：元信息未变不触发事件 | P0 |
 | FR-2.8 | **发现快照**：晚加入者可一次性取当前节点表（`take/count/get/release`）；`release` 非幂等，重复释放返回 `STALE_HANDLE`；快照句柄失效后使用同样返回 `STALE_HANDLE` | P1 |
 | FR-2.9 | **发现报文分页**：单包 ≤ 1400 B；端点列表超出时按条目边界分页（`PAGE_NO`/`PAGE_TOTAL`），**收不全不更新节点表**；单条端点条目本身超限时不发送并计入 `stats.discovery_oversize` | P0 |
+| FR-2.10 | **发现启停**：`discovery_start` 启动发现（组播 + 可选 seed + 本机注册表）；`discovery_stop(rt, timeout_ms)` 停止发现——释放组播 / 单播发现 socket、停止 seed 扫描与信标发送；已发现的节点表按租约自然过期（不立即清表）；同一 Runtime 可再次 `discovery_start`（新 socket 重新绑定）。`timeout_ms` 0 = 不等待在途发现 I/O 收敛（见 [C ABI §7](api/c-abi.md)）。**2026-12-01 落笔，N-99** | P0 |
 
 **网络现实**：组播在工业交换机上不可靠（IGMP snooping 配置不当会静默失效）。**不能把「组播可用」当默认假设。**
 
@@ -160,7 +161,7 @@
 | 编号 | 需求 | 优先级 |
 |---|---|---|
 | FR-9.1 | 节点身份（`node_id`）跨进程重启**保持稳定** | P0 |
-| FR-9.2 | 支持显式配置或自动持久化（`state_dir`）。**自动模式要求 `state_dir` 非空且可写**；不满足 → `runtime_create` 返回 `INVALID_ARGUMENT`（v1 **不派生**自 machine-id / 主机名 / MAC——见 [架构 §5.1b](architecture.md)）。**自动模式下若 `state_dir` 已被另一仍存活的进程占用（名字文件存活标记有效），`runtime_create` 返回 `CONFLICT`；进程退出后同目录可复用（见 AC-115）** | P0 |
+| FR-9.2 | 支持显式配置或自动持久化（`state_dir`）。**自动模式要求 `state_dir` 非空且可写**；不满足 → `runtime_create` 返回 `INVALID_ARGUMENT`（v1 **不派生**自 machine-id / 主机名 / MAC——见 [架构 §5.1b](architecture.md)）。**自动模式下若 `state_dir` 已被另一仍存活的进程占用（名字文件存活标记有效），`runtime_create` 返回 `CONFLICT`；进程退出后同目录可复用（见 AC-115）**。**同一进程内两个 Runtime 配成同一 `node_id` → `runtime_create` 返回 `CONFLICT`**（与跨进程 `state_dir` 冲突同码，2026-12-01 N-100；见 AC-115 ④） | P0 |
 | FR-9.3 | 同机多进程可共享同一主机身份，用进程实例区分（`process_epoch`） | **v1.1**（v1 语义：`node_id` 唯一标识**一个 Runtime 实例**，同机多进程各自独立） |
 | FR-9.4 | **节点名**：`runtime_config.node_name`（创建期不可变），随发现上报；本机可通过 `iocomm_runtime_node_id()` / `iocomm_runtime_node_name()` 查询 | P1 |
 
@@ -391,7 +392,7 @@ v1 **不提供**传输加密与认证。这不是「漏了」，而是**首版�
 | **AC-112** | **`clock_synced` 恒 0（N-11）**：tcp 上收到任意 `DATA` 帧时 `iocomm_message.clock_synced == 0`；抓包可见发送方携带 `CLOCK_SYNCED = 0`（线格式 §3 规则 6）；**删除**该 tag 后接收方仍按 0 处理且不判损坏；inproc 上同样为 0。**不应有**任何配置项或状态能把该值变为 1 | 通过 | 线格式 §3 / 架构 §6.5 |
 | **AC-113** | **交付时句柄表已满（N-19）**：`max_handles = 3`，Runtime 上建 1 个端点 + 1 个 `endpoint_accept` 订阅（共占 2），**conn 名额只剩 1**。① 客户端 A 完成 TCP 连接与双向 HELLO → `accept` 触发一次，回调内 `conn_retain`（conn 名额用满，3/3）；② 客户端 B 完成同样的建连与双向 HELLO → **`accept` 不触发**（回调计数仍为 1）、连接被 FIN（B 侧 `recv` 返回 0 / 断开）、`log_fn` 出现一条含端点名的 ERROR；`stats.protocol_errors` 与 `queue_dropped` **均不递增**。③ 对照组：`conn_destroy(A 的连接)` 释放 conn 名额后，客户端 C 建连 → `accept` 正常触发（计数变 2）。**句柄名额口径**：`max_handles` 是**五类对象句柄合计**（endpoint / conn / subscription / snapshot / monitor；**Runtime 不占**）——端点、订阅、conn 各占 1，因此 `max_handles = 1` 连订阅都建不起来，本用例必须取 3 | 通过 | FR-1.7 / FR-8.5 |
 | **AC-114** | **无消费者端点的入站连接（N-24）**：端点 A 只 `create`，**不注册** `endpoint_accept`、也不启用 `iocomm_subscribe(ep)` / `endpoint_recv(ep)`。对端 `connect` 成功后：① 对端观测到**优雅关闭**——tcp / unix / pipe 上为优雅 FIN（`recv` 返回 0）而非 RST；**inproc 上为断开通知驱动的 `connected = FALSE`**（无 FIN / RST，见 c-abi §5.1b）；② `conn_count(A) == 0`；③ `log_fn` 出现一条含端点名的 WARN；④ `stats.protocol_errors` 与 `queue_dropped` 均不递增。对照组：同一端点在 `connect` 前调 `iocomm_subscribe(ep)` → 连接存活、消息正常投递、`conn_count(A) == 1` | 通过 | FR-8.8 |
-| **AC-115** | **共用 `state_dir`（N-25）**：进程 P1 以 `node_id = 0` + 可写 `state_dir = D` 创建 Runtime → `OK`；同机进程 P2 用**同一** `D`、`node_id = 0` 创建 → **`CONFLICT`**，`message` 含 `D`；P2 改用显式 `node_id` 或另一个 `state_dir` → `OK`。对照组：P1 退出（`destroy`）后 P2 用同一 `D` 重新创建 → `OK`（存活探测随进程结束而失效） | 通过 | FR-9.2 |
+| **AC-115** | **共用 `state_dir`（N-25）+ 同进程重复 `node_id`（N-100）**：进程 P1 以 `node_id = 0` + 可写 `state_dir = D` 创建 Runtime → `OK`；同机进程 P2 用**同一** `D`、`node_id = 0` 创建 → **`CONFLICT`**，`message` 含 `D`；P2 改用显式 `node_id` 或另一个 `state_dir` → `OK`。对照组：P1 退出（`destroy`）后 P2 用同一 `D` 重新创建 → `OK`（存活探测随进程结束而失效）。**④ 同进程重复 `node_id`（N-100）**：同一进程内先以显式 `node_id = X` 建 Runtime A → `OK`；**未销毁 A** 时同进程再以 `node_id = X` 建 Runtime B → **`CONFLICT`**；`destroy(A)` 后再以 `X` 建 → `OK`（存活表随销毁注销） | 通过 | FR-9.2 |
 | **AC-116** | **Stopped 后不可重启（N-22）+ 写操作返回码（N-21）+ 只读可用（N-57）**：`stop` 后：① 对同一 Runtime 调 `runtime_start` → `ICOMM_ERR_CLOSED`；② `endpoint_create` / `iocomm_subscribe` / `conn_send` 各返回 `ICOMM_ERR_CLOSED`（**不是** `INVALID_STATE`）；③ `stop` 重复调用返回 `ICOMM_OK`（幂等）、`drain` 合法；④ `run_once` / `run_for` 仍可调用（**用于排空在途**——`stop` 不取消在途操作，只停止接受新写）；⑤ `destroy` 后重建 Runtime 一切正常；⑥ **只读查询全部返回 `OK`**（2026-11-18 补，N-57）：`stats_snapshot` / `conn_status` / `endpoint_get` / `endpoint_count` / `diagnostic_dump` / **`runtime_node_id`** / **`runtime_node_name`** / `discovery_snapshot_take/count/get/release` 各调一次，均不得返回 `CLOSED`（**调用前提**——本项场景本身就是 `stop` 之后，此时句柄必然有效；要排除的只是「尚未 `create`、没有 Runtime 句柄」这一不可达情形。按 C ABI §4，`runtime_node_id` 自动模式下**`create` 后即有值**，本项不额外要求先 `start`；建 Runtime 之前的版本查询用 `iocomm_abi_version()`。2026-11-19，gap-68） | 通过 | FR-6.5 / FR-8.1 |
 | **AC-117** | **`endpoint_accept` 与端点级收消息正交（N-37 / N-51）**：同一 `ep` 上**先** `endpoint_recv(ep)` 再 `endpoint_accept(ep, fn)` → 后者返回 `ICOMM_OK`（**不是** `INVALID_STATE`）；随后客户端 `connect` → `fn` **仍被触发一次**、同时 `endpoint_recv(ep)` 能拉到该连接的消息。反向顺序（先 accept 后 recv）结果相同；同一端点注册**两个** accept 回调 → 两个都按注册顺序各触发一次。**注册与连接并发**：在 `connect` 进行中的同时注册第二个 accept 回调，**不要求**该在途连接被补发交付（§6.4 未规定补发），但要求**不得崩溃、不得重复交付** | 通过 | FR-6.8 / FR-8.11 |
 | **AC-118** | **端点级持有后 `conn_retain` 不改路由（N-38）**：端点已启用 `iocomm_subscribe(ep)` 时，在 accept 回调内对 inbound 调 `conn_retain` → 返回 `ICOMM_OK`；此后对同一 `conn_recv(conn)` → 返回 `ICOMM_ERR_INVALID_STATE`，而对端发来的消息仍由 `on_msg` 收到（**不双投**）。对照组：端点**未**启用端点级收消息时，同一流程下 `conn_recv` 能正常收到 | 通过 | FR-8.11 |
@@ -412,6 +413,8 @@ v1 **不提供**传输加密与认证。这不是「漏了」，而是**首版�
 | **AC-135** | **① `HELLO_ACK` 在握手前到达（F-04）**<br>- 未收到 `HELLO` 时注入 `HELLO_ACK` → **忽略**（不关闭、不改变状态）；随后正常 `HELLO` → 握手成功；<br>- 对照组：未收到 `HELLO` 时注入 `DATA` → 关闭（与 §5 规则 3 同口径）。<br>**② 端序标志（F-12）**<br>- 注入一帧 `flags = 0x00`（`bit0 = 0`，big-endian 标志）的 `DATA` → 接收方回 `ERROR(MALFORMED)` 后关闭；<br>- 注入一帧 `flags = 0x02`（保留位置 1）→ 同上（`MALFORMED`）。<br>- 对照组：`flags = 0x01`（little-endian）→ 正常解析。 | 通过 | FR-4.3 |
 | **AC-136** | **步骤**：A、B 两个 Runtime，**B 的租约自报值远大于 A 的配置** —— B 上报 `LEASE_MS = 60000`，A 配置 `discovery_config.lease_ms = 3000`。<br>**断言**：<br>- ① B 停止发 `BEACON` 后，A 在 **≤ 3000 ms + 一个信标周期**内产生 `LEFT` 并从 `discovery_snapshot` 移除 B（按 **A 的** 3000 ms，不是 B 自报的 60000 ms）；<br>- ② 对照组：B 的上报值改为 1000（小于 A 的 3000）→ 仍在 A 的 3000 ms 判 `LEFT`（**不是** 1000）。 | 通过 | FR-2.3 |
 | **AC-137** | **步骤**：一个 Runtime 配置 300 B 的 `node_name`（UTF-8），启动发现，向另一 Runtime 发送 `BEACON`。<br>**断言**：<br>- ① **发送方** `stats.discovery_oversize` **递增 1**（该节点**不发送**——与单条端点条目超限的计数同口径）；<br>- ② 接收方 `discovery_snapshot` 中**不出现**该节点（没有被截断成半截名字的条目）；<br>- ③ 对照组：255 B 的 `node_name` → 正常发送，接收方看到完整名字；<br>- ④ **本机单元文件**（`publish_local`）同样执行此规则：300 B 名字的单元文件条目**不写入**、计数递增、文件整体不受 1400 B 限制（见 [线格式 §8](api/wire-format.md) 的「大小上限按 §8.1 的条目规则执行」）。 | 通过 | FR-9.4 / FR-2.9 |
+| **AC-138** | **计数值族「0 条」与「出错」可区分（N-89）**：① 在**空** Runtime（无连接、无发现快照）上调用 `iocomm_conn_count` / `iocomm_discovery_snapshot_count`：返回 `0` 且调用**后** `err.code == ICOMM_OK`（库已写入；**调用方无需预置 `err`**）；② 用一个**已销毁 / 无效**句柄调用同一函数：返回 `0` 且 `err.code == ICOMM_ERR_STALE_HANDLE`；③ **对照组**：不预置 `err`（用栈上未经初始化的 `err`）跑 ①，断言 `err.code == ICOMM_OK` 仍成立——证明库在成功路径也写 `err`，区别于「OK 不写 `err`」的通用入口；④ `err == NULL` 时两种情形均不崩溃、只返回 `0` | 通过 | [C ABI §3.1](api/c-abi.md) count 族例外 |
+| **AC-139** | **发现启停（FR-2.10 / N-99）**：① `discovery_start` 后可发 `BEACON`、节点表随租约填充；② 调 `discovery_stop(rt, 0)` 后：该 Runtime **不再发送 `BEACON`**、不再响应 `CAP_Q`（对端观察其租约到期判 `LEFT`——本端不立即清表）；发现 socket 释放（再次 `discovery_start` 能重新绑定同端口，不报地址占用）；③ **未启动时 `discovery_stop`** → `ICOMM_ERR_INVALID_STATE`；④ **重复 `discovery_stop`** → 幂等（第二次不起作用，按 §3.2.1 矩阵返回）；⑤ `discovery_stop` 后再 `discovery_start` → `OK`，发现恢复正常 | 通过 | FR-2.10 |
 
 > **新增验收项的里程碑归属（2026-11-05）**：**AC-117 / AC-118 / AC-119** 归 **M2**（需要真实的入站连接与 accept 交付）；
 > **AC-120** 归 **M1**（manual 驱动在 M1 已可用）；**AC-121** 归 **M3**（条件集与心跳判定属 M3）。
@@ -432,6 +435,8 @@ v1 **不提供**传输加密与认证。这不是「漏了」，而是**首版�
 > **AC-132**（2026-11-24，FR-5.3 单向故障）归 **M3**——与 AC-123 同一设施（tcp 心跳 + 假时钟 + 出站丢包注入），不新增依赖。
 > **AC-133 / AC-134 / AC-136 / AC-137**（2026-11-24，线格式批次）归 **M4**——同一发现设施（FakeTransport / UDP 注入 + 假时钟）。
 > **AC-135**（同批）归 **M2**——与 AC-90 / AC-92 同一设施（接帧注入 + 握手状态机）。
+> **AC-138**（2026-12-01，N-89）归 **M1**——`conn_count` 与 `endpoint_count` 在 M1 已可用（句柄表 + inproc），`discovery_snapshot_count` 部分可随 M4 发现快照落地后再补；本条以 `conn_count` 的 ①②③ 为主断言，快照计数用同一口径。
+> **AC-139**（2026-12-01，N-99）归 **M4**——需要真实组播 / 单播发现 socket 的绑定与释放，与 AC-7 / AC-93 / AC-131 同一设施。
 >
 > **既有 AC 的同步改动（2026-11-05，共 9 条）**：AC-5 / AC-6（补 `conn_retain` 等非阻塞调用的例外）、
 > **AC-29 / AC-40**（补「端点级收消息未启用」限定；AC-40 另加对照组）、**AC-33 / AC-33b**（补多次注册的持有与销毁边界）、
