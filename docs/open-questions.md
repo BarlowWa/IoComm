@@ -1,5 +1,9 @@
 # IoComm 待核实问题清单（2026-10-20）
 
+> **🆕 2026-12-01 新增登记（待落笔）见 §10.10——N-89～N-101 共 13 项**（c-abi 契约缺口 10 条 + 跨文档口径 3 条），**均尚未落笔**。
+> 其中 **N-89**（`count` 族会读到未初始化的 `err`，照字面实现即错）优先级最高；N-90 / N-95 / N-100 需先拍板再落笔，其余可直接落。
+> 这批原散落在审查报告（`.tmp_research/backlog-status-2026-11-24.md` 的 `M2–M12` / `MA-4` / `mi-5` / `mi-7`），**此前不在本清单**，故 §1–§10.9 看起来「无未决项」但仍有活口。
+>
 > **⚠️ 最新批次见 [§10 2026-11-05 第二轮复核](#10-2026-11-05-第二轮复核对-n-36n-52-落笔提交的验收)——N-53 / N-54 契约缺陷已修；N-55 / N-57 / N-60 已于 2026-11-18 收口，N-61 / N-62 / N-63 已裁决落笔（见 §10.5）；N-56 / N-58 已闭合，N-59 已核实（降 B4）**。
 > **2026-11-19 复核补充**：本轮修正 §8.4 / §8.5 的**提交号引用**（按内容等价换成本仓库存在的提交）、§5 的作废行计数，并在 `ci/README.md` 补明检查器对否定式覆盖的**实际覆盖面**；另订正 `requirements.md` 的 AC-E3 句柄口径与上一批变更记录里的变异测试条数。**未新增任何未决项。**
 > **2026-11-18 复核补充**：本轮又收口 **N-65**（`wire-format.md` 里「关组播改 seed 可绕开 100 端口上限」的错误建议），并清理 §5 的 6 条作废行、§9.3 N-45 行的「待定」、§9.6c 的「未闭合」引言。**除 §10.6 的平台外部事实外，本清单无未决契约项**。
@@ -605,3 +609,36 @@
 | **N-86** | major（req-arch T3） | 架构 §7 的 T1–T9 没有「子进程探针 / 线程数枚举 / 进程外 fd-RSS 计数」接缝，而 AC-E2 / AC-24 / AC-83 / AC-E3 / AC-E5 全依赖它们 | **已落笔**：架构 §7 新增 **T10**（测试接缝清单）；相关 AC 在正文注明依赖哪条接缝 |
 | **N-87** | major（req-arch T3） | NFR-5（确定性）没有显式覆盖列；NFR-6 / NFR-7 / NFR-8 此前**没有任何验收落点** | **已落笔**：NFR 表下新增「非功能需求 → 验收的落点」映射；新增 **AC-E7**（离线构建 / 产物大小 / 许可证），归 **M0**；NFR-5 的落点写死为 AC-E1 + AC-123 / AC-124 |
 | **N-88** | minor（req-arch R-2 / R-3） | S2 仍写「验证…**可用性**」（可读作存在性），且 mio 版本下限与 feature 门未落到决策处（cr-abi §2 crate 表 / 架构 §10.3） | **已落笔**：本批已在 S2 判据写明「行为验证 + ≥2 并发客户端」；mio 下限 `0.7.6` / `os-ext` 已在 `platform-support.md §2.3` 给出；**版本约束已固化进架构 §2 的 crate 表**（`iocomm-core` 行），S2 判据引用同一值 |
+
+### 10.10 2026-12-01 登记批次（N-89～N-101：c-abi 契约缺口 + 跨文档口径）
+
+> **来源**：`.tmp_research/backlog-status-2026-11-24.md`（基准 `204a783`）里判为 OPEN、但**从未登记 N 编号**的一批条目
+> （c-abi 的 `M2/M4/M5/M6/M7/M8/M9/M10/M11/M12`、req-arch 的 `MA-4`、platform-adr 的 `M-1`，以及 `mi-5`/`mi-7`）。
+> 本批对**当前文件逐条重核**（不采信上述快照），并更正快照里 2 处过期判定（M8 的「部分失败未定」与 platform M-1 的「未拆」已不成立，见各条）。
+> **本表是登记（待落笔），不是已处置**——各条仅给证据与建议处置；确属「需拍板」的另行标注。
+> 行号对应 2026-12-01 工作区版本，后续改动会漂移，定位以函数名 / 章节锚点为准。
+
+**A. c-abi 契约缺口（10 条）**
+
+| ID | 原严重度 | 项 | 证据（当前原文） | 建议处置 / 状态 |
+|---|---|---|---|---|
+| **N-89** | **B1** | **`count` 类函数的「0/出错」不可区分，且会读到未初始化的 `err`** | `c-abi.md §3.1`（`:160`）「返回 `ICOMM_OK` → `err` **不被写入**」；矩阵 `:211`「`conn_count`/`snapshot_count` …出错返回 0 并置 `err`」；`:1772`「空快照也返回 0（调用方**据 `err.code` 区分**）」 | **建议**：把 `count` 族**从 §3.1「OK 不写 `err`」的总规则中单独列出**——它们**无论成功与否都写 `err`**（成功 `code=OK`、空快照 `OK`、出错置码）。理由：这是唯一「照 `:1772` 做就**必**读未初始化内存（含 `message[256]`）」的项。**照字面实现即错，优先级最高**。状态：登记（待落笔） |
+| **N-90** | **B1** | **`runtime_destroy` 的线程归属与「CANCELLED 恰好一次」的兑现方式未定义** | `:474` `void iocomm_runtime_destroy(rt)`；`:1618` 只禁「**回调内**调用」；`:1653` 承诺「所有尚未触发的异步回调**恰好以 CANCELLED 触发一次**，执行中的回调先跑完」。全文**无**「loop 线程禁调」、**无**「CANCELLED 是同步等待还是在调用线程触发」 | **建议**：① 与回调同等**禁止在 loop 线程**调用（manual 单线程驱动 loop 时，loop 线程调 destroy 无法兑现「先跑完回调」）；② 明确 CANCELLED 回调在**调用者线程同步触发**（manual）／由 **IO 线程停线程前逐一触发**（owned），并写明「destroy 返回时回调已全部结束」。**需拍板**（manual 跨线程触发会与正在 `run_once` 的 loop 线程冲突，须定「destroy 时 loop 必须不在跑」）。状态：登记（待拍板） |
+| **N-91** | **B1** | **`iocomm_message_release` 的语义未定义** | `:1478` payload「仅在回调期间 / 下一次 recv 前有效」；`:1549`「释放 recv 返回的消息。可重复调用（幂等）」——**未定义释放什么**（payload 归谁 / 是否需归还内部 arena），**未禁回调内 release**（`:1610` `@lifetime` 只说回调内指针有效，不说可否 release） | **建议**：① 写明 release 的作用对象（把 payload 容量归还库的接收缓冲 / arena）；② 明写「**回调内不得 release**（回调参数非 recv 返回物，`@lifetime` 已界定其生命周期）」，避免释放已复用缓冲。状态：登记（待落笔） |
+| **N-92** | **B2** | **订阅句柄的生命周期无状态表** | `:219` `unsubscribe` 矩阵只列 `STALE_HANDLE/INVALID_STATE/WOULD_DEADLOCK/TIMEOUT`，无「重复 unsubscribe」「父对象已销毁后 unsubscribe」区分规则；全文无订阅句柄状态表；订阅产出入口有三处（`:1510` `subscribe`、`:1515` `conn_subscribe`、`:1637` 两个 `*_condition_subscribe`，及 accept 回调句柄），释放手段未统一 | **建议**：补一张订阅句柄状态表（活跃 → 本订阅回调内取消 → 活跃 → 父对象销毁连带失效），统一口径为「**重复 unsubscribe / 父对象已销毁 → `STALE_HANDLE`**」，与 FR-1.2「重复注销 → STALE_HANDLE」对齐；标明每个产出入口的释放手段。状态：登记（待落笔） |
+| **N-93** | **B2** | **取消表（§5.2）漏三类触发** | 取消表 `:1019-1027` 的 7 行内，`close_graceful` / `CLOSE_AFTER` / **非扇出组的** `endpoint_destroy` 命中 **0**；`:1050` 却说 close_graceful 的「在途异步发送 on_done 按实际结果或 CANCELLED 报告」——表里无对应行去裁决 | **建议**：补三行——`close_graceful`（本端主动关闭 → `CANCELLED`）、`CLOSE_AFTER` 路径的失败项、非扇出组 `endpoint_destroy`（逐条 `CANCELLED`）。**注**：快照判「扇出组混合结果未定」**已不成立**——`:1397-1402` 已定义「全成 OK / 全败 WOULD_BLOCK / 部分失败报 OK+`queue_dropped`」，本条只剩「取消表缺触发」。状态：登记（待落笔） |
+| **N-94** | B2 | **Stopped 下的「只读」白名单漏项（`destroy` 不属本缺口）** | `:376` 的「只读查询完整白名单」列到 `monitor_get_stats`，**缺** `monitor_poll`、`*_recv`；`:202` 的 `CLOSED` 聚合行只举例「`endpoint_create`/`connect*`/`subscribe`/`*_send*`/…等」，靠「其余写操作」开放式兜底。**注（2026-12-01 复核更正）**：`destroy` **不是**缺口——`:376` 已列入 Stopped 可用集合、`:385` 明写「`destroy` 在任意状态可用」 | **建议**：① 视是否需要在 Stopped 下排空监控，把 `monitor_poll` / `*_recv` 补进 `:376` 只读白名单（若确认合法）；② `:202` 的「其余写操作」改为**封闭列举**（`send`/`close*`/`unsubscribe`/`send_cancel`/`set_overflow`/`monitor_open` 等），使调用方不必猜边界——**但不得把 `destroy`/`stop`/`drain`/`run_*` 列进去**（它们依 `:376`/`:385` 本就可用）。状态：登记（待落笔，措辞级偏中） |
+| **N-95** | B2 | **回调内允许/禁止清单无默认规则** | `:1612` `@forbid`、`:1643` `@allow` 两张清单**均无**「未列出 = 允许 / 禁止」的默认句；`set_overflow`、`reconfigure` 等入口不在任一清单，实现者各按一套理解 | **建议**：在 `@forbid`/`@allow` 上方加一句**默认规则**——「凡未在 `@special`/`@allow` 显式许可、且不在 `@forbid` 列举的调用，按**与 loop 线程托管冲突与否**判定：非阻塞的所有权/注册类 → 允许；阻塞型 → `@forbid`」，并点名 `set_overflow`/`reconfigure` 归属。状态：登记（待拍板，需定默认方向） |
+| **N-96** | B2 | **`ep_owner == 0` 无主连接的溢出策略未定** | `:1236` 只说「各自一条发送队列 + 接收队列，条数容量取 runtime 默认，字节预算同 §6.0」，**未说**用哪个溢出策略、是否受 `tune_config.overflow_policy` 影响 | **建议**：定为「无主连接**跟随 runtime 级 `default_overflow_policy`，且受 `tune_config` 热更新**（无端点可挂，故不参与端点级覆盖）」。状态：登记（待落笔） |
+| **N-97** | B2 | **`endpoint_destroy` 后存活出站连接的 `ep_owner` 未定义** | `:677-679` 出站连接「转为独立队列后继续存活」，**未说** `ep_owner` 是否归 0；`:1990` dump 只规定「`ep_owner == 0` 的无主出站连接报 `0`」——销毁后该连接报 0 还是旧端点句柄未定，影响 dump / `conn_status` / 扇出判定 | **建议**：明写「`endpoint_destroy` 后其出站连接的 `ep_owner` **归 0**（成为无主连接）」，dump/`conn_status` 据此报 0；并在 AC-102 补一条 dump 断言。状态：登记（待落笔） |
+| **N-98** | B2 | **四处 `timeout`/`linger` 的 0 语义缺失** | `linger_ms`（`:1048-1055` 仅讲 inproc，无 0 义）、`discovery_stop(timeout_ms)`（`:1763` 无注释）、`connect_timeout_ms`（`:912` 无 0 义）、`unsubscribe(timeout_ms=0)`（`:1524` 无） | **建议**：四者统一补 0 义——`connect_timeout_ms=0` = 只尝试 TCP 建立一次；`linger_ms=0` = 不等内核 flush、立即 FIN；`unsubscribe(timeout_ms=0)` = 不等在本轮回调、置失效标记即返回；`discovery_stop(0)` = 不等待、立即停发并释放端口。状态：登记（待落笔） |
+
+**B. 跨文档口径（3 条）**
+
+| ID | 原严重度 | 项 | 证据（当前原文） | 建议处置 / 状态 |
+|---|---|---|---|---|
+| **N-99** | B2 | **`iocomm_discovery_stop` 无 FR 归属** | `requirements.md` 全文 `discovery_stop` **零命中**；仅 `architecture.md` 有行为描述。它是有返回码的公开入口，却无需求层来源 | **建议**：补一条 P0 FR（或并入 FR-2.x「发现生命周期」），写明「停止后发 `LEFT`、释放端口与「种子」扫描、可再 `start`」，并挂一条 AC（未启动 → `INVALID_STATE`、重复 `stop` → 幂等、`timeout_ms` 0 义见 N-98）。状态：登记（待落笔） |
+| **N-100** | B3 | **同进程两个 Runtime 配同一 `node_id` 仍「库不检测」** | `architecture.md:568`「同进程内两个 Runtime 被显式配成同一 `node_id` … 后写者覆盖，库不检测」；`requirements.md` FR-9.2 隔离语义未覆盖此情形（只检出跨进程共用 `state_dir`） | **建议**：与 N-25（跨进程共用 `state_dir` → `CONFLICT`）同口径，**同进程重复 `node_id` 也 `CONFLICT`**（`runtime_create` 时查本进程已存活 Runtime 的 `node_id`）；补 FR-9.2 第四条款。状态：登记（待拍板，涉及是否要扩展隔离语义） |
+| **N-101** | B3 | **本机 IPC 的 socket 寻址口径两处不一（与发现单元文件目录无关）** | `architecture.md:542`「实际 socket 文件放 **`/run/iocomm/`** 或命名管道，不在 `/tmp`」↔ `platform-support.md:124`「Unix domain socket …优先 **abstract namespace**」——两处讲的是同一件事（unix socket 怎么寻址）却给了不同方案。**注（2026-12-01 复核更正）**：`architecture.md:567` 是**本地发现单元文件的目录**（`$XDG_RUNTIME_DIR/iocomm/local/`），与 socket 寻址是**两套不同机制**，**不并入本项**；只借用其「每用户目录」惯例作参照 | **建议**：统一 socket 寻址口径——`architecture.md:542` 改为「优先 abstract namespace（零残留）；需 pathname 时落 `$XDG_RUNTIME_DIR/iocomm/`（回退 `$HOME/.iocomm/`），**不再用 `/run`**（系统级、需 root、与每用户口径冲突）」，与 `platform-support.md:124` 对齐。**`architecture.md:567` 的发现目录不动**（它是单元文件目录，非 socket）。状态：登记（待落笔，措辞级） |
+
+> **同时清理（措辞级，不单列 N）**：① `requirements.md:324` AC-48 整行仍挂〔v1.1〕，但正文已分 `monitor_ttl`(v1)/`capture_ttl`(v1.1)——标签与内容已对齐，属外观项；② `README.md:149` 与 `ADR-001:50` 的 Windows 栏仍写「Server 2016+」，未同步 `platform-support.md` 的「发版门槛 / 客户端 best-effort」双档。
