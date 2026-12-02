@@ -50,7 +50,7 @@ Server 2016 = build 14393。以下特性在它上面**不可用**：
 | `TCP_KEEPIDLE` / `TCP_KEEPINTVL` | ❌（Win10 1709+ 才有） | `SIO_KEEPALIVE_VALS` |
 | `SO_REUSEPORT` | ❌ | 单 acceptor + IOCP 分发 |
 | `SO_REUSEADDR` | ⚠️ 语义不同（会抢占端口） | 服务端用 `SO_EXCLUSIVEADDRUSE` |
-| **跨进程名字锁**（`CreateMutexW`） | ⚠️ `Global\` 命名空间的 mutex **不受特权限制**（`SeCreateGlobalPrivilege` 只约束 Global 命名空间的 file mapping / symbolic link，**不含 mutex**；2026-11-23 按 Microsoft `kernel-object-namespaces` 官方文档订正）。真正的风险是 **`Global\` 对象对所有会话可见**——同一台机器上安全域外的会话可干扰或探测该锁；**且跨会话唯一性只在所有会话都走 `Global\` 时成立** | **默认 `Global\iocomm_<hash>`（跨会话可见）；创建失败时回退 `Local\iocomm_<hash>`**（同会话可见，**同机跨会话的端点名唯一性不保证**），并写 `log_fn` WARN。fallback 覆盖的是**对象已被其他安全上下文以冲突权限持有、或本地安全策略干预**这类异常，不是常规路径；需要会话隔离的部署请显式配置会话本地锁（见 [架构 §6.4](architecture.md#64-跨进程名表fr-15-三态查询)） |
+| **跨进程名字锁**（`CreateMutexW`） | ⚠️ `Global\` 命名空间的 mutex **不受特权限制**（`SeCreateGlobalPrivilege` 只约束 Global 命名空间的 file mapping / symbolic link，**不含 mutex**；2026-11-23 按 Microsoft `kernel-object-namespaces` 官方文档订正）。真正的风险是 **`Global\` 对象对所有会话可见**——同一台机器上安全域外的会话可干扰或探测该锁；**且跨会话唯一性只在所有会话都走 `Global\` 时成立** | **默认 `Global\iocomm_<hash>`（跨会话可见）；创建失败时回退 `Local\iocomm_<hash>`**（同会话可见，**同机跨会话的端点名唯一性不保证**），并写 `log_fn` WARN。fallback 覆盖的是**对象已被其他安全上下文以冲突权限持有、或本地安全策略干预**这类异常，不是常规路径；**库不提供「选 `Local\` 做会话隔离」的配置入口**（v1 无此开关，见 [架构 §6.4](architecture.md#64-跨进程名表fr-15-三态查询)）——`Local\` 仅作为 `Global\` 创建失败时的内部回退，不供调用方主动选择（2026-12-02 N-115 订正此前「显式配置会话本地锁」的悬空引用） |
 
 **可用**：Winsock 2、IOCP、命名管道、组播、`AcceptEx`/`ConnectEx`、overlapped IO。
 
@@ -138,7 +138,7 @@ readelf --version-info libiocomm.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail 
 | **KYSEC 安全模块** | 白名单流程；优先 socket/pipe，不用 SysV IPC |
 | **默认 `nofile=1024`** | 显式 `LimitNOFILE`（systemd） |
 | **临时端口段与发现端口相邻/重叠**（2026-11-05 发现 N-48；**2026-11-10 按 D-4 迁出**） | 发现用的端口块为**组播 `23100` + 单播 `23101..23200`**（[线格式 §8.1](api/wire-format.md) 有选择理由的逐项核对）。**默认配置下不冲突**：Linux `ip_local_port_range` 默认 `32768–60999`、Windows 默认 `49152–65535`，块完全在外。**主要残余风险——`ip_local_port_range` 被人调宽到覆盖 23100 段**（离线加固基线、容器编排方、安全加固脚本都可能这么做）：此时期内核仍可能把该段分给**出站连接自动选源端口**的进程，抢先占走端口 → `discovery_start` 因 `bind` 失败返回 `RESOURCE_EXHAUSTED`。**核对方法**：`cat /proc/sys/net/ipv4/ip_local_port_range`，确认该区间**与 `23100–23200` 无交集**（只比上界不够——区间整体移到更高处同样无交集，却会被「上界 < 23100」误判）。**若确实重叠**：用 `sysctl -w net.ipv4.ip_local_reserved_ports=23100-23200` **保留**该段（与 N-48 短期方案相同的机制，只是端口不同），并让发现先于大量出站连接启动。**另一类冲突不在本行范围**：同机第三方软件若**显式** `bind` 了该段内的某个固定端口，内核保留段也拦不住——按端口块选择时的 IANA 核对（[线格式 §8.1](api/wire-format.md)）只能降低撞上「已注册服务」的概率，不能消除现场自定端口。**反方向**：发现占用 101 个端口、把内核对其它进程的出站端口分配切成两截的问题，随迁移一并消失（前提是 `ip_local_port_range` 未被调宽覆盖本段） |
-| **`/tmp` 1–3 天清理** | socket 文件放 `/run`，不放 `/tmp` |
+| **`/tmp` 1–3 天清理** | socket 文件**不放 `/tmp`、也不用 `/run`**——优先 abstract namespace（零残留）；需 pathname 时落每用户目录 `$XDG_RUNTIME_DIR/iocomm/`（与 §3.2 同口径，2026-12-02 N-114 订正此前「放 `/run`」） |
 | **debuginfo 不可得** | 采购时索取 `kernel-devel` / `kernel-debuginfo` / SRPM |
 | **国产网卡驱动** | 不假设多队列/RSS；提供单队列退化；启动时输出 `ethtool` 自检 |
 | **seed 部署的防火墙要求**（2026-11-18，N-60） | 配置了 `seeds` 的一端会向 seed 主机的 **`23101..23200` 整段 100 个端口**各发一个 `CAP_Q`（bootstrap 扫描，[线格式 §8.1](api/wire-format.md)）。**seed 主机的防火墙必须放行该 UDP 段**——只开单个端口会漏：库无法预知对端从段内取了哪个端口。稳态只需对端 `BEACON` 上报的那一个端口，但 bootstrap 第一包必须扫全段。**建议规则**：`udp dport 23100-23200 accept`（含组播口 `23100`，若同时启用组播）。**不要**指望「配了 seed 就不用开组播口」——两条路径的端口要求不同，但都在同一段内 |

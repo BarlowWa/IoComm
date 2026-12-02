@@ -203,7 +203,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free。
 
 | 函数族 | 可能的错误码（`OK` 除外） |
 |---|---|
-| `iocomm_runtime_create` | `INVALID_ARGUMENT`（`cfg` 为 NULL / `max_message_size > 1 GiB` 或 **< 56 B**（见 §6.0）/ `queue_budget_bytes` 或 `queue_total_bytes` 非 0 且 **< 1 KiB** / **`max_handles > 16777215`**（句柄索引 24 位，见 §6.0）/ 枚举非法 / **`node_id == 0` 时 `state_dir` 为空或不可写**）、`CONFLICT`（`node_id == 0` 时 `state_dir` 的名字文件已被**另一存活进程**占用，见 `runtime_config.node_id` 注释）、`RESOURCE_EXHAUSTED`（**本进程存活 Runtime 已达 255 个**，Runtime 标签耗尽，见架构 §5.1）、`INTERNAL` |
+| `iocomm_runtime_create` | `INVALID_ARGUMENT`（`cfg` 为 NULL / `max_message_size > 1 GiB` 或 **< 56 B**（见 §6.0）/ `queue_budget_bytes` 或 `queue_total_bytes` 非 0 且 **< 1 KiB** / **`max_handles > 16777215`**（句柄索引 24 位，见 §6.0）/ 枚举非法 / **`node_id == 0` 时 `state_dir` 为空或不可写**）、`CONFLICT`（**两种**：① `node_id == 0` 时 `state_dir` 的名字文件已被**另一存活进程**占用；② **同进程**已存活 Runtime 配成相同 `node_id`——**不论 `node_id` 是否显式**（含两个 `node_id == 0` 共用 `state_dir` 派生撞车）。均见 `runtime_config.node_id` 注释；②为 2026-12-02 N-116 补，与 N-100 fail-fast 裁决一致）、`RESOURCE_EXHAUSTED`（**本进程存活 Runtime 已达 255 个**，Runtime 标签耗尽，见架构 §5.1）、`INTERNAL` |
 | `iocomm_runtime_start` | `STALE_HANDLE`、`INTERNAL`（Running 上重复调用幂等 `OK`）；**Stopped 下见下行**（`CLOSED`）。**无 `WOULD_DEADLOCK`、无 `TIMEOUT`、无 `WOULD_BLOCK`**——它不等待任何东西（manual 下只做状态迁移、不启动线程，见 §4） |
 | `iocomm_runtime_drain` | `STALE_HANDLE`、`WOULD_BLOCK`（**manual 模式**下仍有在途操作，见下方注释）、`TIMEOUT`（**owned 模式**等满 `timeout_ms` 仍未收敛；此时**不保证已排空**）、`WOULD_DEADLOCK`（**`timeout_ms > 0` 且在 loop 线程或回调内**——owned 下它要等 IO 线程收敛，等待即自锁；`timeout_ms == 0` 不等待，**不返回此码**）、`INTERNAL`（Stopped 下合法） |
 | `iocomm_runtime_stop` | `STALE_HANDLE`、`TIMEOUT`、`WOULD_DEADLOCK`（**loop 线程或回调内**且 `timeout_ms > 0`——它要等 IO 收敛，等待即自锁；`timeout_ms == 0` 不等待，**不返回此码**）、`INTERNAL`（Stopped 下幂等） |
@@ -225,24 +225,24 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free。
 | `iocomm_subscribe` / `iocomm_conn_subscribe` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（`recv` 已启用，§6.4 二选一；`conn_subscribe` 另有「该连接已由端点级订阅 / 拉取持有」，见 §5.2）、`RESOURCE_EXHAUSTED`、`INTERNAL` |
 | `iocomm_conn_condition_subscribe` / `iocomm_endpoint_condition_subscribe` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `INVALID_STATE`**——状态订阅与消息接收是两条独立的通道，不受 §6.4 的 `subscribe` / `recv` 二选一约束 |
 | `iocomm_unsubscribe` | `STALE_HANDLE`（句柄已释放 / 父对象已销毁 / **重复 unsubscribe**，见 §6.4 订阅句柄状态表）、`WOULD_DEADLOCK`（loop 线程；本订阅回调内除外）、`TIMEOUT`、`INTERNAL`。**无 `INVALID_STATE`**——订阅句柄只有活跃 / 失效两态（2026-12-01，N-92） |
-| `iocomm_conn_close_graceful` | `STALE_HANDLE`、`INVALID_STATE`、`WOULD_DEADLOCK`（loop 线程 / 回调内）、`TIMEOUT`、`INTERNAL` |
+| `iocomm_conn_close_graceful` | `STALE_HANDLE`、`WOULD_DEADLOCK`（loop 线程 / 回调内）、`TIMEOUT`、`INTERNAL`。**无 `INVALID_STATE`**——句柄有效的任意状态都可优雅关闭（Stopped 下亦合法，见 §4 状态机；已断开的连接照常 flush 残留后关闭；重复调用命中失效句柄 → `STALE_HANDLE`），此前列了但无触发定义（2026-12-02 N-107 删） |
 | `iocomm_conn_retain` | `STALE_HANDLE`、`INTERNAL`。**任意线程可调**（含 loop 线程与 accept 回调内）——它只改所有权表，不等待、不投递、不阻塞，因此**没有 `WOULD_DEADLOCK`、没有 `TIMEOUT`**（2026-11-05，N-36：此前与 `unsubscribe` 同行的写法会使 AC-29 / AC-40 的用法直接失败） |
 | `iocomm_connect`（**点对点**） | `STALE_HANDLE`、`INVALID_ARGUMENT`、`NOT_SUPPORTED`、`TIMEOUT`、`DISCONNECTED`、`WOULD_DEADLOCK`、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `NO_RECEIVER`**——它是点对点建连，不存在「无接收者」（2026-11-24，mi3） |
 | `iocomm_connect_node` | 同 `iocomm_connect`，另加 `NOT_FOUND`（节点或端点成员不在发现表中，见 §5.2a） |
-| `iocomm_connect_async` / `iocomm_connect_node_async` | 同步返回：`STALE_HANDLE`、`INVALID_ARGUMENT`、`NOT_SUPPORTED`、`NOT_FOUND`（仅 `connect_node_async`，见 §5.2a）、`WOULD_DEADLOCK`、`RESOURCE_EXHAUSTED`、`INTERNAL`；其余结果走 `on_done` |
+| `iocomm_connect_async` / `iocomm_connect_node_async` | 同步返回：`STALE_HANDLE`、`INVALID_ARGUMENT`、`NOT_SUPPORTED`、`NOT_FOUND`（仅 `connect_node_async`，见 §5.2a）、`RESOURCE_EXHAUSTED`、`INTERNAL`；其余结果走 `on_done`。**无 `WOULD_DEADLOCK`**——异步入口只做代际校验并入队、内部投递到 loop，不等待、不阻塞 loop，故在 loop 线程 / 回调内调用合法（它是 manual 单线程建连的唯一合法路径；照矩阵字面加检测会直接毁掉 manual 建连，2026-12-02 N-102，与 N-36 `conn_retain` 同类缺陷） |
 | `iocomm_conn_send`（**点对点**） | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`、`TOO_LARGE`、`WOULD_BLOCK`、`DISCONNECTED`、`TIMEOUT`、`WOULD_DEADLOCK`、`CLOSED`、`INTERNAL`。**无 `NO_RECEIVER`**（点对点，同上） |
 | `iocomm_endpoint_send`（**扇出**） | 同上，另加 `NO_RECEIVER`（该端点当前无成员连接，见 §6.1） |
-| `iocomm_conn_send_async` / `iocomm_endpoint_send_async` | 同步返回：`STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`、`TOO_LARGE`、`WOULD_DEADLOCK`、`CLOSED`、`RESOURCE_EXHAUSTED`（`op_id` 空间耗尽，见 §6.2）、`INTERNAL`；其余走 `on_done` |
+| `iocomm_conn_send_async` / `iocomm_endpoint_send_async` | 同步返回：`STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`、`TOO_LARGE`、`CLOSED`、`RESOURCE_EXHAUSTED`（`op_id` 空间耗尽，见 §6.2）、`INTERNAL`；其余走 `on_done`。**无 `WOULD_DEADLOCK`**——同 `connect_async`，异步入口只入队、不阻塞 loop（2026-12-02 N-102） |
 | `iocomm_send_cancel` | `STALE_HANDLE`、`NOT_FOUND`（op 已完成）、`INVALID_ARGUMENT`、`INTERNAL` |
 | `iocomm_endpoint_recv` / `iocomm_conn_recv` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（已 subscribe；**`conn_recv` 另有「该连接已由端点级订阅 / 拉取持有」——此时路由在端点队列，且该情形 `err` 照常填充**，见 §6.4）、**`DISCONNECTED`（仅 `conn_recv` 的返回码，且仅 inproc 排空窗口：连接已断开且可交付残留已取空——先取空、再报此码，2026-11-13；tcp 上 `conn_recv` 不返回它，重连期间句柄有效、`conn_recv` 按 FIFO 正常返回；与 `on_done(DISCONNECTED)` 是不同通道，后者见 §5.2 取消表）**、`TIMEOUT`、`WOULD_DEADLOCK`、`INTERNAL`。**无 `CLOSED`**——`*_recv` 在 Stopped 下仍可用（属 §4 只读白名单，用于排空在途入站，2026-12-01 N-94） |
 | `iocomm_discovery_start` | `STALE_HANDLE`、`INVALID_ARGUMENT`（含 **seed 格式非法**——非 0 port / 空 host / 解析失败 / 长度 > 255 B / `seed_count > 0` 而 `seeds` 为 NULL，见 `discovery_config.seeds` 注释）、`ALREADY_EXISTS`（已启动）、`NOT_SUPPORTED`、`RESOURCE_EXHAUSTED`、`INTERNAL` |
-| `iocomm_discovery_stop` | `STALE_HANDLE`、`INVALID_STATE`（未启动）、`WOULD_BLOCK`、`TIMEOUT`、`INTERNAL` |
+| `iocomm_discovery_stop` | `STALE_HANDLE`、`INVALID_STATE`（未启动）、`TIMEOUT`（`timeout_ms > 0` 等满仍未收敛）、`WOULD_DEADLOCK`（**`timeout_ms > 0` 且在 loop 线程 / 回调内**——它要等在途发现 I/O 收敛，等待即自锁；`timeout_ms == 0` 不等待、**不返回此码**，口径同 `runtime_stop`/`drain`）、`INTERNAL`。**无 `WOULD_BLOCK`**——此前列了但全文无触发定义（2026-12-02 N-106 删）；`WOULD_DEADLOCK` 由 2026-12-02 N-103 补 |
 | `iocomm_discovery_snapshot_take` | `STALE_HANDLE`、`RESOURCE_EXHAUSTED`、`INTERNAL` |
 | `iocomm_discovery_snapshot_release` | **无错误通道**（AC-95 豁免）：返回值承载——`0` = 成功，`ICOMM_ERR_STALE_HANDLE` = 重复释放或快照句柄已失效，`ICOMM_ERR_INTERNAL` = 内部错误 |
 | `iocomm_monitor_open` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`RESOURCE_EXHAUSTED`、`INTERNAL` |
 | `iocomm_monitor_poll` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`CLOSED`（ttl 到期）、`WOULD_DEADLOCK`（loop 线程 `timeout_ms > 0`）、`INTERNAL`。**无 `TIMEOUT`**：超时以 `ICOMM_OK` + `out_n == 0` 报告（见 §9.4 注释；2026-11-05 修正此前矩阵与注释的矛盾） |
-| `iocomm_monitor_close` | `STALE_HANDLE`、`INVALID_STATE`、`WOULD_BLOCK`、`INTERNAL` |
-| `iocomm_monitor_capture_set` / `iocomm_mon_record_payload` / `iocomm_monitor_dump` | `STALE_HANDLE`、`INVALID_STATE`、`NOT_SUPPORTED`（v1）、`RESOURCE_EXHAUSTED`、`NOT_FOUND`、`WOULD_BLOCK`、`INTERNAL` |
+| `iocomm_monitor_close` | `STALE_HANDLE`、`INTERNAL`。**无 `INVALID_STATE`**（重复 close / 已失效 → `STALE_HANDLE`）；**无 `WOULD_BLOCK`**（不获取会竞争的锁，按 §3.3 同一 monitor 单线程串行）——两者此前列了但无触发定义（2026-12-02 N-108 删） |
+| `iocomm_monitor_capture_set` / `iocomm_mon_record_payload` / `iocomm_monitor_dump` | `STALE_HANDLE`、`NOT_SUPPORTED`（v1）、`INTERNAL`；**分函数看其余码**：`capture_set` 另有 `INVALID_STATE`（`max_payload_bytes == 0` 时 `capture_set(on=1)`，见 §9.4 状态机）、`WOULD_BLOCK`（内部锁不可即时取得）、`RESOURCE_EXHAUSTED`（`max_total_bytes` 达上限）；`mon_record_payload`（v1.1）另有 `INVALID_STATE`（捕获未启用）、`RESOURCE_EXHAUSTED`（配额）、**`NOT_FOUND`（`capture_id` 对应的环槽位已被提前回收，载荷视图失效，见 §9.3 `retain_window` 规模约束）**；`monitor_dump` 另有 `RESOURCE_EXHAUSTED`，**无 `INVALID_STATE` / `WOULD_BLOCK` / `NOT_FOUND`**（只读导出当前快照，不按 id 定位，不会 NOT_FOUND）。此前三函数共用「INVALID_STATE / WOULD_BLOCK」，`dump` 无触发定义（2026-12-02 N-108 澄清，`NOT_FOUND` 归属 `mon_record_payload` 而非 `dump`） |
 | `iocomm_monitor_get_stats` / `iocomm_stats_snapshot` / `iocomm_conn_status` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INTERNAL` |
 | `iocomm_diagnostic_dump` | `STALE_HANDLE`、`RESOURCE_EXHAUSTED`、`INTERNAL`。**线程属性**：与 `stats_snapshot` 同属「返回拷贝的安全入口」，**可跨线程**（2026-11-05；此前未在架构 §3.3 列出，已补） |
 | `iocomm_message_release` / `iocomm_free_text` / `iocomm_strerror` / `iocomm_version_string` / `iocomm_abi_version` / `iocomm_runtime_destroy` | **无错误通道**（AC-95 豁免） |
@@ -316,6 +316,9 @@ typedef struct iocomm_runtime_config {
      *    另以独占创建占住 `<state_dir>/iocomm.owner`（记 `<node_id>` + `<pid>` + 启动时间）：
      *    若已被**另一个仍存活的进程**占用（属主 pid 存活、启动时间相符），
      *    runtime_create 返回 **CONFLICT**，message 指明该 state_dir；属主已退出则接管并重写。
+     *  **同进程查重**（2026-12-02，N-116 / 与 N-100 一致）：不论 node_id 是否显式，
+     *    runtime_create 都查本进程已存活 Runtime 的 node_id——与既有 Runtime 重复 → **CONFLICT**
+     *    （两个 node_id == 0 共用同一 state_dir 派生撞车亦属此类）。见架构 §6.4b 文件名行。
      *  **v1 不做任何主机级派生**（machine-id / MachineGuid / 主机名 / MAC 均不参与）：
      *  主机级纯函数会让同机多进程得到同一 NodeId（违反「每 Runtime 独立」），
      *  掺随机盐又会让重启后 NodeId 变化（违反 FR-9.1）。只读文件系统请显式配置 node_id。 */
@@ -380,7 +383,7 @@ int32_t iocomm_runtime_create(const iocomm_runtime_config* cfg,
  *
  * | 状态 | 允许的操作 |
  * |---|---|
- * | **Created**（create 后、start 前） | 创建端点 / 连接 / 订阅 / 监控者 / 启动发现；消息可入队但**不会发出** |
+ * | **Created**（create 后、start 前） | 创建端点 / 连接 / 订阅 / 监控者 / 启动发现；消息可入队但**不会发出**。**`run_once` / `run_for` 亦可用**（manual 模式下驱动 loop 的唯一手段，Created 起即可驱动——与下方「manual 下 `start` 只做状态迁移」一致，2026-12-02 N-110） |
  * | **Running** | 全部操作 |
  * | **Stopped**（stop 后） | 只能 `stop`（幂等）/ `drain` / `destroy` / **`run_once` / `run_for`** / **对象释放类**（`endpoint_destroy` / `conn_destroy` / `conn_abort` / `conn_close_graceful` / `unsubscribe` / `monitor_close`——停止不关闭连接，清理仍须可做）/ 只读查询；**其余写操作**返回 `ICOMM_ERR_CLOSED`；句柄仍然有效。**自动重连属于写操作 → 停止**；已登记的 `on_done` 仍会触发。**`run_once` 在 Stopped 下合法**——manual 模式的 `drain` 正需要继续驱动 loop 才能排空。**只读查询的完整白名单**（2026-11-18，N-57 补全；2026-12-01 N-94 补 `monitor_poll` / `*_recv`）：`conn_status` / `stats_snapshot` / `endpoint_count` / `endpoint_get` / `endpoint_lookup` / `conn_get` / `conn_count` / `discovery_snapshot_take/count/get/release` / `diagnostic_dump` / `runtime_node_id` / `runtime_node_name` / `endpoint_local_addr` / `monitor_get_stats` / **`monitor_poll`**（读已产生记录，不写新数据）/ **`endpoint_recv` / `conn_recv`**（排空在途入站，只读语义；Stopped 下 `stop` 不关闭连接、只停止接受新写，残留可读）——**凡是只读的都在此列**，不受 `CLOSED` 影响 |
  * | 已销毁 | 任意入口返回 `ICOMM_ERR_STALE_HANDLE` |
@@ -567,7 +570,8 @@ int32_t iocomm_runtime_node_id(iocomm_runtime_t rt, uint64_t* out_node_id,
 
 /* 取回本机节点名（来自 runtime_config.node_name）。buf 不足时返回
  * ICOMM_ERR_RESOURCE_EXHAUSTED，并由 out_len 给出所需长度（不含 NUL）；
- * 未配置名字时 out_len = 0。 */
+ * 未配置名字时 out_len = 0。**任意线程可调用，返回拷贝**（创建期不可变，
+ * 与 runtime_node_id 同理；2026-12-02 N-111）。 */
 int32_t iocomm_runtime_node_name(iocomm_runtime_t rt, char* buf, uint64_t buf_len,
                                  uint64_t* out_len, iocomm_error* err);
 
@@ -1096,8 +1100,8 @@ int32_t iocomm_conn_destroy(iocomm_runtime_t rt, iocomm_conn_t conn,
  * 故 manual 应用应在 loop 线程之外调用、并同时有其他线程继续驱动 `run_once`，直到本函数返回。
  * `linger_ms` 在 inproc 上**不作为内核 flush 的等待量**，但仍作为**等待 loop 推进的上限**（因此 `TIMEOUT` 有来源）。
  * **`TIMEOUT` 仍可能出现**：等待 loop 推进的时间超时（manual 模式另一方停止驱动时）。
- * **返回值以 §3.2.1 矩阵为准**（`STALE_HANDLE` / `INVALID_STATE` / `WOULD_DEADLOCK` / `TIMEOUT` / `INTERNAL`，
- * **无 `WOULD_BLOCK`**）；`WOULD_BLOCK` 是 `runtime_drain` 的码，不是本函数的。 */
+ * **返回值以 §3.2.1 矩阵为准**（`STALE_HANDLE` / `WOULD_DEADLOCK` / `TIMEOUT` / `INTERNAL`，
+ * **无 `INVALID_STATE`、无 `WOULD_BLOCK`**）——句柄有效即任意状态可关闭（2026-12-02 N-107 删 `INVALID_STATE`）；`WOULD_BLOCK` 是 `runtime_drain` 的码，不是本函数的。 */
 int32_t iocomm_conn_close_graceful(iocomm_runtime_t rt, iocomm_conn_t conn,
                                    uint64_t linger_ms, iocomm_error* err);
 
@@ -1125,7 +1129,7 @@ int32_t iocomm_conn_status(iocomm_runtime_t rt, iocomm_conn_t conn,
  * **仅能由 loop 线程调用**（架构 §3.3；owned 模式下应用线程调用属 UB）——
  * 任意线程要枚举连接请用 `iocomm_diagnostic_dump`（§8）。 */
 uint32_t iocomm_conn_count(iocomm_runtime_t rt, iocomm_endpoint_t ep,
-                           iocomm_error* err);  /* 出错返回 0 并置 err */
+                           iocomm_error* err);  /* count 族：成功与出错都写 err——成功 code=ICOMM_OK 并返回实数，出错置码并返回 0；调用方无需预置 err（§3.1，2026-12-02 N-105） */
 int32_t  iocomm_conn_get  (iocomm_runtime_t rt, iocomm_endpoint_t ep,
                            uint32_t index, iocomm_conn_t* out_conn,
                            iocomm_error* err);
@@ -1711,7 +1715,10 @@ void iocomm_message_release(iocomm_message* msg);
          - `send_cancel`                 → 允许；**取消已完成的 op 返回 `NOT_FOUND`，不会再触发 `on_done`**
                                            （「恰好一次」是硬约束，不允许在 on_done 内取消自己导致第二次回调）
          - `monitor_close`               → 允许（监控回调不存在，故仅 on_done 场景）
-         - `discovery_stop`              → 允许；本次 discovery 回调跑完后停止
+         - `discovery_stop`              → 允许；本次 discovery 回调跑完后停止。
+                                           **`timeout_ms > 0` 时在 loop 线程 / 回调内返回 `WOULD_DEADLOCK`**
+                                           （要等在途发现 I/O 收敛，等待即自锁；同 `runtime_stop`/`drain`）——
+                                           回调内请传 `timeout_ms == 0`（不等待、不会自锁）。2026-12-02 N-103
          - `runtime_wakeup`              → 允许
          - `conn_retain` / `conn_subscribe` → 允许，**不返回** `WOULD_DEADLOCK`。
                                            **若该端点已启用端点级收消息**，两者的行为**不同**：
@@ -1722,6 +1729,12 @@ void iocomm_message_release(iocomm_message* msg);
          - `endpoint_accept` / `conn_condition_subscribe` / `endpoint_condition_subscribe`
                                          → 允许（注册类入口，非阻塞、同步生效；同样**不返回** `WOULD_DEADLOCK`。
                                             线程口径见架构 §3.3——它们与 `subscribe` 同级，须串行化或经 loop 线程调用）
+         - `subscribe`（端点级 `iocomm_subscribe(ep)`）/ `discovery_start`
+                                         → 允许（非阻塞注册类入口，同步生效、不返回 `WOULD_DEADLOCK`；
+                                            架构 §3.3 线程表明确标「含回调内」，2026-12-02 N-112 显式补入本清单）
+         - `conn_abort`（本回调交付的 conn）→ 允许（异常路径：若协议层已无法恢复，在回调内直接 RST 关闭；
+                                            与 `conn_destroy(本回调 conn)` 同为豁免，**仅限本回调交付的连接**——
+                                            销毁**非本回调**的连接仍属 `@forbid` 返回 `WOULD_DEADLOCK`。2026-12-02 N-113）
          - 任何**异步**发送 / 连接            → 允许（内部投递到 loop）
 @except  `iocomm_accept_fn` 的 inbound 句柄**可以**在回调内 conn_destroy
          （用于拒绝入站连接），不返回 WOULD_DEADLOCK
@@ -1848,9 +1861,10 @@ int32_t iocomm_discovery_start(iocomm_runtime_t rt,
  *   - 单元文件放在**每用户的固定目录**（`$XDG_RUNTIME_DIR/iocomm/local/` 等），**与本 Runtime 的 `state_dir` 无关**；
  *     同一用户下的 Runtime 互相可见，跨用户不可见；
  *   - `discovery_start` 无法写单元文件 → `INTERNAL`（不静默降级）；启动后写失败 → ERROR 日志并重试。 */
-/* `discovery_stop(timeout_ms)`：停止发现、释放组播/单播发现 socket、停止 seed 扫描；已收节点按租约自然过期（立即清表见 N-99 落笔后的 FR）。
+/* `discovery_stop(timeout_ms)`：停止发现、释放组播/单播发现 socket、停止 seed 扫描、**删除本 Runtime 的单元文件（等价一次 `LEFT`）**；已收节点按租约自然过期（立即清表见 N-99 落笔后的 FR）。
  * **`timeout_ms = 0`（2026-12-01，N-98）**：**不等待在途发现 I/O 收敛**——标记停止后立即返回；
  * 需要确认发现 socket 已释放、在途报文处理完毕的，传 > 0 等满，超时 → `ICOMM_ERR_TIMEOUT`（此时已进入停止态、socket 释放不保证完成）。
+ * **`timeout_ms > 0` 在 loop 线程 / 回调内返回 `ICOMM_ERR_WOULD_DEADLOCK`**（要等在途 I/O 收敛，等待即自锁；`timeout_ms == 0` 不返回此码，2026-12-02 N-103）。
  * 同一 Runtime 再次 `discovery_start` 不受旧停止的影响（新 socket 重新绑定）。 */
 int32_t iocomm_discovery_stop(iocomm_runtime_t rt, uint64_t timeout_ms, iocomm_error* err);
 
@@ -2425,6 +2439,10 @@ typedef struct iocomm_monitor_stats {
 #define ICOMM_MONITOR_STATS_INIT { sizeof(iocomm_monitor_stats), 0 }
 
 /* 〔v1.1〕运行时开关载荷捕获（FR-10.14）。v1 下恒返回 ICOMM_ERR_NOT_SUPPORTED。
+ *
+ * **v1 优先级（2026-12-02 N-109）**：`NOT_SUPPORTED` 先于任何运行态错误——v1 库中该入口
+ * 根本不存在功能，**即使 Runtime 已 Stopped（矩阵 §3.2.1 会把它判 `CLOSED`），v1 仍返回 `NOT_SUPPORTED`**，
+ * 不返回 `CLOSED`。Stopped 判 `CLOSED` 只适用于该入口已实现的版本（v1.1+）。
  *
  * 整定的状态机：
  *

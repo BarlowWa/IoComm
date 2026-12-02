@@ -48,7 +48,7 @@
 | FR-2.7 | 重复宣告去重：元信息未变不触发事件 | P0 |
 | FR-2.8 | **发现快照**：晚加入者可一次性取当前节点表（`take/count/get/release`）；`release` 非幂等，重复释放返回 `STALE_HANDLE`；快照句柄失效后使用同样返回 `STALE_HANDLE` | P1 |
 | FR-2.9 | **发现报文分页**：单包 ≤ 1400 B；端点列表超出时按条目边界分页（`PAGE_NO`/`PAGE_TOTAL`），**收不全不更新节点表**；单条端点条目本身超限时不发送并计入 `stats.discovery_oversize` | P0 |
-| FR-2.10 | **发现启停**：`discovery_start` 启动发现（组播 + 可选 seed + 本机注册表）；`discovery_stop(rt, timeout_ms)` 停止发现——释放组播 / 单播发现 socket、停止 seed 扫描与信标发送；已发现的节点表按租约自然过期（不立即清表）；同一 Runtime 可再次 `discovery_start`（新 socket 重新绑定）。`timeout_ms` 0 = 不等待在途发现 I/O 收敛（见 [C ABI §7](api/c-abi.md)）。**2026-12-01 落笔，N-99** | P0 |
+| FR-2.10 | **发现启停**：`discovery_start` 启动发现（组播 + 可选 seed + 本机注册表）；`discovery_stop(rt, timeout_ms)` 停止发现——释放组播 / 单播发现 socket、停止 seed 扫描与信标发送、**删除本 Runtime 的本机单元文件（等价一次 `LEFT`）**；已发现的节点表按租约自然过期（不立即清表）；同一 Runtime 可再次 `discovery_start`（新 socket 重新绑定）。`timeout_ms` 0 = 不等待在途发现 I/O 收敛（见 [C ABI §7](api/c-abi.md)）。**2026-12-01 落笔，N-99；2026-12-02 补删单元文件，N-117** | P0 |
 
 **网络现实**：组播在工业交换机上不可靠（IGMP snooping 配置不当会静默失效）。**不能把「组播可用」当默认假设。**
 
@@ -414,7 +414,7 @@ v1 **不提供**传输加密与认证。这不是「漏了」，而是**首版�
 | **AC-136** | **步骤**：A、B 两个 Runtime，**B 的租约自报值远大于 A 的配置** —— B 上报 `LEASE_MS = 60000`，A 配置 `discovery_config.lease_ms = 3000`。<br>**断言**：<br>- ① B 停止发 `BEACON` 后，A 在 **≤ 3000 ms + 一个信标周期**内产生 `LEFT` 并从 `discovery_snapshot` 移除 B（按 **A 的** 3000 ms，不是 B 自报的 60000 ms）；<br>- ② 对照组：B 的上报值改为 1000（小于 A 的 3000）→ 仍在 A 的 3000 ms 判 `LEFT`（**不是** 1000）。 | 通过 | FR-2.3 |
 | **AC-137** | **步骤**：一个 Runtime 配置 300 B 的 `node_name`（UTF-8），启动发现，向另一 Runtime 发送 `BEACON`。<br>**断言**：<br>- ① **发送方** `stats.discovery_oversize` **递增 1**（该节点**不发送**——与单条端点条目超限的计数同口径）；<br>- ② 接收方 `discovery_snapshot` 中**不出现**该节点（没有被截断成半截名字的条目）；<br>- ③ 对照组：255 B 的 `node_name` → 正常发送，接收方看到完整名字；<br>- ④ **本机单元文件**（`publish_local`）同样执行此规则：300 B 名字的单元文件条目**不写入**、计数递增、文件整体不受 1400 B 限制（见 [线格式 §8](api/wire-format.md) 的「大小上限按 §8.1 的条目规则执行」）。 | 通过 | FR-9.4 / FR-2.9 |
 | **AC-138** | **计数值族「0 条」与「出错」可区分（N-89）**：① 在**空** Runtime（无连接、无发现快照）上调用 `iocomm_conn_count` / `iocomm_discovery_snapshot_count`：返回 `0` 且调用**后** `err.code == ICOMM_OK`（库已写入；**调用方无需预置 `err`**）；② 用一个**已销毁 / 无效**句柄调用同一函数：返回 `0` 且 `err.code == ICOMM_ERR_STALE_HANDLE`；③ **对照组**：不预置 `err`（用栈上未经初始化的 `err`）跑 ①，断言 `err.code == ICOMM_OK` 仍成立——证明库在成功路径也写 `err`，区别于「OK 不写 `err`」的通用入口；④ `err == NULL` 时两种情形均不崩溃、只返回 `0` | 通过 | [C ABI §3.1](api/c-abi.md) count 族例外 |
-| **AC-139** | **发现启停（FR-2.10 / N-99）**：① `discovery_start` 后可发 `BEACON`、节点表随租约填充；② 调 `discovery_stop(rt, 0)` 后：该 Runtime **不再发送 `BEACON`**、不再响应 `CAP_Q`（对端观察其租约到期判 `LEFT`——本端不立即清表）；发现 socket 释放（再次 `discovery_start` 能重新绑定同端口，不报地址占用）；③ **未启动时 `discovery_stop`** → `ICOMM_ERR_INVALID_STATE`；④ **重复 `discovery_stop`** → 幂等（第二次不起作用，按 §3.2.1 矩阵返回）；⑤ `discovery_stop` 后再 `discovery_start` → `OK`，发现恢复正常 | 通过 | FR-2.10 |
+| **AC-139** | **发现启停（FR-2.10 / N-99）**：① `discovery_start` 后可发 `BEACON`、节点表随租约填充；② 调 `discovery_stop(rt, 0)` 后：该 Runtime **不再发送 `BEACON`**、不再响应 `CAP_Q`（对端观察其租约到期判 `LEFT`——本端不立即清表）；发现 socket 释放（再次 `discovery_start` 能重新绑定同端口，不报地址占用）；**本机视角该节点立即 `LEFT`**——`discovery_stop` 删除本 Runtime 的本机单元文件（等价一次 `LEFT`，见 [架构 §6.4b](architecture.md)），同用户下其它 Runtime 下一轮目录扫描即不再见该 `node_id`（2026-12-02 N-117）；③ **未启动时 `discovery_stop`** → `ICOMM_ERR_INVALID_STATE`；④ **重复 `discovery_stop`** → 幂等（第二次不起作用，按 §3.2.1 矩阵返回）；⑤ `discovery_stop` 后再 `discovery_start` → `OK`，发现恢复正常 | 通过 | FR-2.10 |
 
 > **新增验收项的里程碑归属（2026-11-05）**：**AC-117 / AC-118 / AC-119** 归 **M2**（需要真实的入站连接与 accept 交付）；
 > **AC-120** 归 **M1**（manual 驱动在 M1 已可用）；**AC-121** 归 **M3**（条件集与心跳判定属 M3）。
@@ -435,7 +435,7 @@ v1 **不提供**传输加密与认证。这不是「漏了」，而是**首版�
 > **AC-132**（2026-11-24，FR-5.3 单向故障）归 **M3**——与 AC-123 同一设施（tcp 心跳 + 假时钟 + 出站丢包注入），不新增依赖。
 > **AC-133 / AC-134 / AC-136 / AC-137**（2026-11-24，线格式批次）归 **M4**——同一发现设施（FakeTransport / UDP 注入 + 假时钟）。
 > **AC-135**（同批）归 **M2**——与 AC-90 / AC-92 同一设施（接帧注入 + 握手状态机）。
-> **AC-138**（2026-12-01，N-89）归 **M1**——`conn_count` 与 `endpoint_count` 在 M1 已可用（句柄表 + inproc），`discovery_snapshot_count` 部分可随 M4 发现快照落地后再补；本条以 `conn_count` 的 ①②③ 为主断言，快照计数用同一口径。
+> **AC-138**（2026-12-01，N-89）归 **M1**——`conn_count` 与 `discovery_snapshot_count` 在 M1 已可用（句柄表 + inproc）；本条以 `conn_count` 的 ①②③ 为主断言，快照计数用同一口径（`discovery_snapshot_count` 部分随 M4 快照落地后再补）。**不以 `endpoint_count` 为依据**——它无错误通道（[C ABI §3.2.1](api/c-abi.md)），返回 0 与「无端点」不可区分，不参与本 AC（2026-12-02 N-118）。
 > **AC-139**（2026-12-01，N-99）归 **M4**——需要真实组播 / 单播发现 socket 的绑定与释放，与 AC-7 / AC-93 / AC-131 同一设施。
 >
 > **既有 AC 的同步改动（2026-11-05，共 9 条）**：AC-5 / AC-6（补 `conn_retain` 等非阻塞调用的例外）、

@@ -143,7 +143,7 @@ manual 模式下**只有一个宿主线程**在驱动 loop。因此：
 | `*_send_async` / `connect*_async` / `runtime_wakeup` | **是**（内部投递到 loop） |
 | `conn_send` / `endpoint_send` / `*_recv` / `unsubscribe`（同步） | 否（一句柄一线程；loop 线程调用返回 `WOULD_DEADLOCK`。**唯一例外**：在**本订阅自己的回调内**用 `unsubscribe` 取消本订阅 → `ICOMM_OK`，见 C ABI §6.4 `@special` 与 AC-5） |
 | `runtime_reconfigure` | **是**（内部投递到 loop，异步生效） |
-| `subscribe` / `conn_subscribe` / `endpoint_accept` / `conn_condition_subscribe` / `endpoint_condition_subscribe` / `discovery_start` / `discovery_stop` | 否（调用方串行化，或经 `run_once` 线程调用——**含回调内**；见下方「注册类入口」）——2026-11-05，N-39 |
+| `subscribe` / `conn_subscribe` / `endpoint_accept` / `conn_condition_subscribe` / `endpoint_condition_subscribe` / `discovery_start` / `discovery_stop` | 否（调用方串行化，或经 `run_once` 线程调用——**含回调内**；见下方「注册类入口」）——2026-11-05，N-39。**例外**：`discovery_stop` 的 `timeout_ms > 0` 在 loop 线程 / 回调内会等在途 I/O 收敛而自锁 → `WOULD_DEADLOCK`，回调内须传 `timeout_ms == 0`（同 `runtime_stop`/`drain`；2026-12-02，N-103） |
 | `conn_retain` | **是**（只改所有权表，不等待、不投递）——2026-11-05，N-36 |
 | 指标快照 `iocomm_stats_snapshot` / `conn_status` / `monitor_get_stats` / `diagnostic_dump` | **是**（返回拷贝） |
 | `monitor_poll` / 载荷查询 / `monitor_dump` / `monitor_close` | 否（同一 monitor 单线程串行；SPSC 消费端） |
@@ -736,11 +736,11 @@ enum ErrorCode {
 
 | # | 里程碑 | 产出 | 验收 |
 |---|---|---|---|
-| **M0** | 骨架 | C ABI 头（C99 可编译）+ crate 划分 + CI 三平台构建 | AC-P1 / AC-P5 / AC-18 / AC-24 / AC-35 / AC-95 / **AC-E7** |
-| **M1** | inproc 闭环 | 句柄表（**Runtime 标签 + 代际 + 索引**，§5.1）+ Runtime + 端点/连接模型 + **跨进程名字表（§6.4）** + **端点名格式/长度校验（§c-abi 5.1a）** + **手动驱动语义（`run_once` / `run_for`）** + `inproc` 传输（FR-3.5–3.12） | AC-4 / AC-11 / AC-25 / AC-32 / AC-33 / AC-36 / AC-40 / AC-80 / AC-81 / AC-82 / AC-83 / AC-84 / AC-89 / AC-100 / AC-102 / **AC-108** / **AC-109** / **AC-111** / **AC-114** / **AC-115** / **AC-116** / **AC-120** / **AC-129** |
-| **M2** | TCP + 双向 | tcp 传输 + accept + connect + send/recv/subscribe + 异步排队超时 + **[线格式](api/wire-format.md)（HELLO 握手 · ERROR 帧 · 尺寸协商）** + **端点级套接字参数（`TCP_NODELAY` / backlog）** | AC-1 / AC-2 / AC-10 / AC-29 / AC-30 / AC-31 / AC-33b / **AC-33c** / AC-39 / AC-73 / AC-74 / AC-75 / AC-76 / AC-77 / AC-78 / AC-90 / AC-92 / AC-99 / AC-103 / AC-104 / **AC-106** / **AC-110** / **AC-112** / **AC-113** / **AC-117 / AC-118 / AC-119** / **AC-122** |
+| **M0** | 骨架 | C ABI 头（C99 可编译）+ crate 划分 + CI 三平台构建 | AC-P1 / AC-P5 / AC-18 / AC-24 / AC-35 / AC-95 / **AC-E7** / **AC-127**（输出结构体布局冻结基线，M0 门禁——见 requirements §AC-127 归属注） |
+| **M1** | inproc 闭环 | 句柄表（**Runtime 标签 + 代际 + 索引**，§5.1）+ Runtime + 端点/连接模型 + **跨进程名字表（§6.4）** + **端点名格式/长度校验（§c-abi 5.1a）** + **手动驱动语义（`run_once` / `run_for`）** + `inproc` 传输（FR-3.5–3.12） | AC-4 / AC-11 / AC-25 / AC-32 / AC-33 / AC-36 / AC-40 / AC-80 / AC-81 / AC-82 / AC-83 / AC-84 / AC-89 / AC-100 / AC-102 / **AC-108** / **AC-109** / **AC-111** / **AC-114** / **AC-115** / **AC-116** / **AC-120** / **AC-129** / **AC-138** |
+| **M2** | TCP + 双向 | tcp 传输 + accept + connect + send/recv/subscribe + 异步排队超时 + **[线格式](api/wire-format.md)（HELLO 握手 · ERROR 帧 · 尺寸协商）** + **端点级套接字参数（`TCP_NODELAY` / backlog）** | AC-1 / AC-2 / AC-10 / AC-29 / AC-30 / AC-31 / AC-33b / **AC-33c** / AC-39 / AC-73 / AC-74 / AC-75 / AC-76 / AC-77 / AC-78 / AC-90 / AC-92 / AC-99 / AC-103 / AC-104 / **AC-106** / **AC-110** / **AC-112** / **AC-113** / **AC-117 / AC-118 / AC-119** / **AC-122** / **AC-135** |
 | **M3** | 状态与监控 | 心跳 + 条件集 + 指标 + 诊断（JSON 结构见 AC-94）+ **消息监控（信封级）** + **自动重连语义** | AC-3 / AC-5 / AC-6 / AC-12 / AC-13 / AC-15 / AC-20 / AC-27 / AC-28 / AC-37 / AC-41 / AC-42 / AC-43 / AC-44 / AC-45 / AC-53 / AC-55 / AC-57 / AC-59 / AC-64 / AC-68 / AC-71 / AC-72 / AC-86 / AC-91 / AC-94 / AC-101 / **AC-105** / **AC-121** / **AC-123** / **AC-124** / **AC-125** / **AC-126** / **AC-132** |
-| **M4** | 发现 | 组播 + 单播 seed + 节点身份 + 阶段二端点能力 + **[发现线格式](api/wire-format.md#8-发现报文阶段一--阶段二)** + **`connect_node` 地址解析** | AC-7 / AC-9 / AC-14 / AC-16 / AC-21 / AC-22 / AC-23 / AC-34 / AC-38 / AC-79 / AC-85 / AC-87 / AC-93 / **AC-107** / **AC-131** |
+| **M4** | 发现 | 组播 + 单播 seed + 节点身份 + 阶段二端点能力 + **[发现线格式](api/wire-format.md#8-发现报文阶段一--阶段二)** + **`connect_node` 地址解析** | AC-7 / AC-9 / AC-14 / AC-16 / AC-21 / AC-22 / AC-23 / AC-34 / AC-38 / AC-79 / AC-85 / AC-87 / AC-93 / **AC-107** / **AC-131** / **AC-128** / **AC-133** / **AC-134** / **AC-136** / **AC-137** / **AC-139** |
 | **M5** | 本机 IPC | Linux unix socket + Windows 命名管道 | AC-P3 / AC-8 / AC-17 / AC-19 / AC-26 / AC-88 / **AC-33d** / **AC-130** |
 | **M6** | 平台与加固 | 麒麟/UOS 实机 + glibc 2.17 基线 + soak | AC-P1 / AC-P2 / AC-P3 / AC-P4 / AC-P5 / AC-E1 / AC-E2 / AC-E3 / AC-E4 / AC-E5 / AC-E6 |
 | **M7** | **v1.1** 载荷捕获与审计 | arena / 限速 / 双 TTL / dump / 审计 sink 回调（`audit_fn`）/ SLOW / **UDP 传输** / 错误环（FR-5.5b）/ `process_epoch`（FR-9.3） | AC-46 / AC-47 / AC-48 / AC-49 / AC-50 / AC-51 / AC-52 / AC-54 / AC-56 / AC-60 / AC-61 / AC-62 / AC-63 / AC-65 / AC-67 / AC-69 / AC-58 / AC-70 / AC-71b / AC-96 / AC-97 / AC-98 |
