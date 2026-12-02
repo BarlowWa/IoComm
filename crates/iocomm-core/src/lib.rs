@@ -10,6 +10,7 @@
 
 pub mod error;
 pub mod handle;
+pub mod label;
 
 /// crate 版本（供诊断 / 日志）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
