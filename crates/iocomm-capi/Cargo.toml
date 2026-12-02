@@ -1,0 +1,17 @@
+[package]
+name = "iocomm-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IoComm C ABI：对外稳定边界，产出 staticlib / cdylib"
+
+[lib]
+# 产物：libiocomm.so / iocomm.dll / libiocomm.a（AC-E7 以 cdylib 基名 iocomm 计量）。
+name = "iocomm"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+iocomm.workspace = true
+iocomm-core.workspace = true

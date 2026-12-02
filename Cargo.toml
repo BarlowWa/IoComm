@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/iocomm-core",
+    "crates/iocomm-net",
+    "crates/iocomm-transport",
+    "crates/iocomm-discovery",
+    "crates/iocomm-monitor",
+    "crates/iocomm",
+    "crates/iocomm-capi",
+]
+# `cargo build` 默认只构建产出 C ABI 的 capi（其依赖再连带构建其余 6 个）。
+default-members = ["crates/iocomm-capi"]
+
+# 全工作区共享的包元数据。各 crate 用 `version.workspace = true` 等继承。
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/iocomm"
+description = "工业局域网 IO 通信库（Rust 核心 + 纯 C ABI）"
+
+# 依赖在根统一锁定版本，crate 用 `mio.workspace = true` 继承。
+# mio 下限 0.7.6（Windows 命名管道需 os-ext，见架构 §2 / 平台支持 §2.3）；此处锁定 0.8 线。
+[workspace.dependencies]
+mio = { version = "0.8", features = ["os-ext"] }
+
+# 工作区各 crate 的内部路径依赖。
+iocomm-core      = { path = "crates/iocomm-core" }
+iocomm-net       = { path = "crates/iocomm-net" }
+iocomm-transport = { path = "crates/iocomm-transport" }
+iocomm-discovery = { path = "crates/iocomm-discovery" }
+iocomm-monitor   = { path = "crates/iocomm-monitor" }
+iocomm           = { path = "crates/iocomm" }
+
+[profile.release]
+# 库体积（AC-E7 NFR-7「数 MB 量级」）优先：release 开 LTO + 去符号。
+lto = true
+codegen-units = 1
+strip = true
+# 必须 unwind（ADR-001:130 硬约束）：C ABI 入口靠 catch_unwind 把 panic 转成 ICOMM_ERR_INTERNAL（c-abi.md §1）。
+# 用 abort 会使该承诺失效、一个 Rust bug 直接杀宿主——显式写死以杜绝误改。
+panic = "unwind"

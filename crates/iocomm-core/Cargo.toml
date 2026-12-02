@@ -1,0 +1,11 @@
+[package]
+name = "iocomm-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IoComm 核心：事件循环（mio）· 计时器 · 缓冲 · 句柄表 · 错误码"
+
+[dependencies]
+mio.workspace = true

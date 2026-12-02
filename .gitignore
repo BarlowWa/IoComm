@@ -4,3 +4,7 @@
 # Python 字节码（ci/check-ac-e6.py 的副作用产物）
 __pycache__/
 *.pyc
+
+# Cargo 构建产物（含各 crate 子目录下的 target/）
+/target/
+**/target/

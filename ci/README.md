@@ -1,11 +1,11 @@
 # CI
 
-本目录存放**构建期与设计期的自动化检查**。它不是产品的一部分——产品是 `iocomm` 这个 C ABI 库，
-当前尚未开始实现。
+本目录存放**构建期与设计期的自动化检查**。它不是产品的一部分——产品是 `iocomm` 这个 C ABI 库。
 
 > **现状（2026-12-02）**：仓库进入 **M0 骨架**——已有 C ABI 头文件
-> `include/iocomm/iocomm.h`（C99 可编译，63 个导出函数）与两项检查：AC-E6 需求覆盖校验、
-> AC-127① 输出结构体冻结基线。Cargo 工作区与 `.github/workflows/` 尚未建——M0 后续产出。
+> `include/iocomm/iocomm.h`（C99 可编译，63 个导出函数）、**Cargo 工作区（7 crate 划分）**
+> 与以下检查：AC-E6 需求覆盖校验、AC-127① 输出结构体冻结基线、Rust 工作区 fmt/clippy/test/build。
+> `.github/workflows/ci.yml` 已建（设计期检查 + Rust 三 OS 宿主平台矩阵：Linux / Windows / macOS）。
 
 ---
 
@@ -17,14 +17,12 @@ ci/
 ├── check-ac-e6.py            # AC-E6 检查器（见下）
 ├── ac-e6-exceptions.txt      # AC-E6 的显式豁免清单
 ├── freeze-baseline-gen.py    # AC-127① 冻结基线生成器/校验器（见下）
-└── abi-freeze-baseline.json  # 10 个输出结构体的冻结布局基线（M0 首次生成并提交）
+├── abi-freeze-baseline.json  # 10 个输出结构体的冻结布局基线（M0 首次生成并提交）
+└── check-rust.sh             # Rust 工作区检查：fmt + clippy + test + build（见下）
 ```
 
-后续阶段会在 `ci/` 下新增检查器与编排脚本（跨平台，不依赖 CI provider），并新建：
-
-```
-.github/workflows/ci.yml   # 编排：调用 ci/ 下的检查与各阶段的构建/测试（尚未创建）
-```
+`.github/workflows/ci.yml` 负责编排：`design-checks` 作业跑 AC-E6 / 冻结基线 / AC-P5 头文件编译；
+`rust-checks` 作业在 Linux / Windows / macOS 三平台跑 `bash ci/check-rust.sh --release`。
 
 **分工原则**：检查逻辑一律写成 `ci/` 下可直接运行的脚本（本地与 CI 用同一条命令），
 workflow 只负责「什么时候、在哪三个平台上跑」。这样本地复现不依赖 GitHub Actions 的语法，
@@ -152,6 +150,19 @@ python ci/freeze-baseline-gen.py           # 校验：当前 include/ 头文件 
 
 ---
 
+## Rust 工作区检查（check-rust.sh）
+
+```bash
+bash ci/check-rust.sh            # fmt --check + clippy -D warnings + test + debug build
+bash ci/check-rust.sh --release  # 额外跑 release build（LTO/strip/abort 路径）
+```
+
+依次运行 `cargo fmt --all --check` → `cargo clippy --workspace --all-targets -D warnings`
+→ `cargo test --workspace` → `cargo build`（`--release` 时再加 `cargo build --release`）。
+任一步失败即以非 0 退出并点名是哪一步。本地与 CI（`rust-checks` 作业）用**同一条命令**。
+
+---
+
 ## 后续阶段规划
 
 各阶段的 CI 归属对应 `docs/architecture.md` §10.1 的里程碑。**下表是规划，不是现状。**
@@ -159,7 +170,7 @@ python ci/freeze-baseline-gen.py           # 校验：当前 include/ 头文件 
 | 阶段 | 里程碑 | 要做什么 | 依赖 |
 |---|---|---|---|
 | **设计期** | — | AC-E6 覆盖校验 | 无 |
-| **M0 骨架（进行中）** | M0 | **已完成**：C ABI 头（AC-P5 编译、AC-95 导出函数↔矩阵完整性、AC-35①② 静态检查）、AC-127① 冻结基线。**待做**：建 Cargo 工作区（7 crate 划分）→ `ci/` 增 `cargo fmt --check` / `clippy` / `cargo test`；`workflow` 三平台矩阵（Linux x86_64 / Windows / ARM64 交叉）；AC-127② 跨编译单元一致性（随 `monitor_poll` 落地） | Cargo 工作区 |
+| **M0 骨架（进行中）** | M0 | **已完成**：C ABI 头（AC-P5 编译、AC-95 导出函数↔矩阵完整性、AC-35①② 静态检查）、AC-127① 冻结基线、**Cargo 工作区（7 crate）**、`ci/check-rust.sh`（fmt/clippy/test/build）、`.github/workflows/ci.yml`（设计期检查 + Rust 三 **OS 宿主**平台矩阵）。**待做**：AC-127② 跨编译单元一致性（随 `monitor_poll` 落地）；**CPU 架构**的 ARM64 交叉编译；**AC-E7** 三子项（离线 `cargo build --frozen` / 体积阈值 / `cargo-deny licenses`，需产物与工具链——见下「还做不了」） | 产物 / 工具链 |
 | **M1–M5** | M1–M5 | 按里程碑补对应验收的自动化入口；`AC-P5` 已在 M0 落入 | 各阶段产物 |
 | **M6 平台与加固** | M6 | 麒麟/UOS 实机、glibc 2.17 基线检查（`AC-E4` 的 `readelf`）、1000 轮连接/断开（`AC-E3`）、24 h soak（`AC-E5`） | 真机 |
 | **AC-E6 复核** | M6 | 本检查器在 CI 中作为**提交门禁**长期运行 | 无 |
@@ -168,12 +179,12 @@ python ci/freeze-baseline-gen.py           # 校验：当前 include/ 头文件 
 
 | 项 | 卡在什么 |
 |---|---|
-| 三平台构建矩阵 | 没有 Cargo 工作区（M0 后续建） |
-| `AC-E4`（glibc 符号版本） | 没有产物 |
+| ARM64 交叉编译 | 需 `rustup target add aarch64-*` + 交叉链接器（workflow 三平台矩阵先覆盖宿主架构，ARM64 专项后续补） |
+| `AC-E4`（glibc 符号版本） | 需要 Linux 产物 |
 | `AC-E5` / `AC-E3`（soak 与阈值） | 需要长稳运行环境；阈值须在首次 soak **执行前**写死 |
-| `NFR-7`（单库产物 ≤ 数 MB） | 没有产物 |
-| `AC-E7`（离线 `cargo build --frozen` / 产物大小阈值 / `cargo-deny licenses`，归 M0） | 三项均需 Cargo 工作区与产物；① `cargo vendor` + 断网 `--frozen` 与 ③ `cargo-deny` 还依赖本机工具链就绪（当前 `cargo-deny` 未安装）——属环境前置，产物就绪后即可执行 |
-| `AC-35③`（cdylib 导出符号仅 `iocomm_*`） | 需要 cdylib 产物（M0 后续建 crate 后取 `nm -D` / `dumpbin`） |
+| `NFR-7`（单库产物 ≤ 数 MB） | release cdylib 已可产出（M0 空骨架 ~9.7 KB），但**体积阈值须在功能完整后首次实测再写死**（vacuous 阈值无意义） |
+| `AC-E7`（离线 `cargo build --frozen` / 产物大小阈值 / `cargo-deny licenses`，归 M0） | 需 `cargo vendor` + `cargo-deny`（当前 `cargo-deny` 未安装）；② 阈值同 `NFR-7` |
+| `AC-35③`（cdylib 导出符号仅 `iocomm_*`） | cdylib 已产出；M0 尚无 `#[no_mangle]` 导出入口（导出集为空，平凡通过），待 M1 起逐个落地导出函数后再做符号清单核对 |
 
 > **已完成（M0，2026-12-02）**：`AC-P5`（头文件 `gcc -std=c99` / `g++ -std=c++17` 各编译一次）、
 > `AC-35①②`、`AC-127①`（冻结基线）、`AC-95`（头文件 63 个导出函数全部命中 §3.2.1 矩阵、9 个无错误通道函数豁免）。

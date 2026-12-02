@@ -1,0 +1,75 @@
+name: CI
+
+# M0 起：设计期检查（AC-E6 / 冻结基线）+ Rust 工作区检查。
+# 真正的三平台矩阵（Linux x86_64 / Windows / ARM64 交叉）随各传输落地逐步补齐；
+# 当前先保证「每个平台的 fmt/clippy/test/build 都过」。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 最小权限：CI 只读仓库内容，无写、无 secrets。
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  design-checks:
+    # 设计期检查与平台无关，跑一次即可。
+    name: 设计期检查（AC-E6 / 冻结基线 / AC-P5 头文件）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: AC-E6 需求覆盖校验
+        run: python ci/check-ac-e6.py
+
+      - name: AC-127① 输出结构体冻结基线
+        run: python ci/freeze-baseline-gen.py
+
+      - name: AC-P5 头文件 C99 编译
+        run: |
+          echo '#include "iocomm/iocomm.h"' > /tmp/p.c
+          echo 'int main(void){ iocomm_runtime_config c = ICOMM_RUNTIME_CONFIG_INIT; (void)c; return 0; }' >> /tmp/p.c
+          gcc -std=c99 -pedantic-errors -Wall -Wextra -I include -fsyntax-only /tmp/p.c
+
+      - name: AC-P5 头文件 C++17 编译
+        run: |
+          cp /tmp/p.c /tmp/p.cpp
+          g++ -std=c++17 -pedantic-errors -Wall -Wextra -I include -fsyntax-only /tmp/p.cpp
+
+  rust-checks:
+    name: Rust 工作区（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust 工具链（stable + rustfmt + clippy）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cargo 缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: fmt + clippy + test + build
+        shell: bash
+        run: bash ci/check-rust.sh --release

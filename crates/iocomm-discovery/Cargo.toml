@@ -1,0 +1,12 @@
+[package]
+name = "iocomm-discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IoComm 发现：组播 / 单播 seed / 本机注册表（策略 trait + 实现）"
+
+[dependencies]
+iocomm-core.workspace = true
+iocomm-net.workspace = true

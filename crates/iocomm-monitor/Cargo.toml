@@ -1,0 +1,11 @@
+[package]
+name = "iocomm-monitor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IoComm 监控：心跳 / 指标 / 诊断 / 消息监控环形缓冲 / 审计事件"
+
+[dependencies]
+iocomm-core.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "iocomm-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IoComm 传输实现：tcp / unix / pipe / inproc（udp 为 v1.1）"
+
+[dependencies]
+iocomm-core.workspace = true
+iocomm-net.workspace = true
