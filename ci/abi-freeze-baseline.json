@@ -1,0 +1,524 @@
+{
+  "schema": "iocomm-abi-freeze/v1",
+  "generated_by": "ci/freeze-baseline-gen.py",
+  "note": "AC-127① 输出结构体布局冻结基线。字段名/顺序/声明类型/数组维度冻结；宽度以声明类型为准（指针宽度随架构，符号化）。新增字段须走新的 *_v2 结构体，不得修改本清单内结构体。本文件的人工变更即 M0 发布前定型闸。",
+  "abi_major": 1,
+  "abi_minor": 0,
+  "frozen_structs": [
+    "iocomm_message",
+    "iocomm_peer_status",
+    "iocomm_stats",
+    "iocomm_monitor_stats",
+    "iocomm_mon_record",
+    "iocomm_node_info",
+    "iocomm_endpoint_info",
+    "iocomm_peer_info",
+    "iocomm_discovery_event",
+    "iocomm_audit_record"
+  ],
+  "structs": {
+    "iocomm_message": {
+      "fields": [
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "payload",
+          "type": "iocomm_slice"
+        },
+        {
+          "name": "from",
+          "type": "iocomm_conn_t"
+        },
+        {
+          "name": "source_node",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "sequence",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "timestamp_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "correlation_id",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "clock_synced",
+          "type": "uint8_t",
+          "width_bits": 8
+        },
+        {
+          "name": "reserved1",
+          "type": "uint8_t",
+          "array": 7,
+          "width_bits": 8
+        }
+      ]
+    },
+    "iocomm_peer_status": {
+      "fields": [
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "peer_node_id",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "connected",
+          "type": "uint8_t",
+          "width_bits": 8
+        },
+        {
+          "name": "lively",
+          "type": "uint8_t",
+          "width_bits": 8
+        },
+        {
+          "name": "healthy",
+          "type": "uint8_t",
+          "width_bits": 8
+        },
+        {
+          "name": "config_current",
+          "type": "uint8_t",
+          "width_bits": 8
+        },
+        {
+          "name": "reserved1",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "last_rx_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "last_heartbeat_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "reconnect_count",
+          "type": "uint64_t",
+          "width_bits": 64
+        }
+      ]
+    },
+    "iocomm_stats": {
+      "fields": [
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "bytes_sent",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "bytes_received",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "messages_sent",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "messages_received",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "queue_dropped",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "retransmits",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "heartbeat_timeouts",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "reconnects",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "discovery_oversize",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "protocol_errors",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "audit_events",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "send_queue_depth",
+          "type": "int64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "recv_queue_depth",
+          "type": "int64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "send_queue_bytes",
+          "type": "int64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "recv_queue_bytes",
+          "type": "int64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "open_endpoints",
+          "type": "int64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "discovered_peers",
+          "type": "int64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "rtt_p50_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "rtt_p99_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "rtt_max_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        }
+      ]
+    },
+    "iocomm_monitor_stats": {
+      "fields": [
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "emitted",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "lost",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "business_dropped",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "capture_bytes",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "capture_throttled",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "capture_truncated",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "degraded",
+          "type": "uint8_t",
+          "width_bits": 8
+        },
+        {
+          "name": "reserved1",
+          "type": "uint8_t",
+          "array": 7,
+          "width_bits": 8
+        }
+      ]
+    },
+    "iocomm_mon_record": {
+      "fields": [
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "kind",
+          "type": "uint16_t",
+          "width_bits": 16
+        },
+        {
+          "name": "drop_reason",
+          "type": "uint16_t",
+          "width_bits": 16
+        },
+        {
+          "name": "capture_id",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "seq",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "ts_mono_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "ts_wall_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "src_node",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "conn",
+          "type": "iocomm_conn_t"
+        },
+        {
+          "name": "original_len",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "captured_len",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "correlation_id",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "flags",
+          "type": "uint8_t",
+          "width_bits": 8
+        },
+        {
+          "name": "reserved",
+          "type": "uint8_t",
+          "array": 7,
+          "width_bits": 8
+        },
+        {
+          "name": "lost_count",
+          "type": "uint32_t",
+          "width_bits": 32
+        }
+      ]
+    },
+    "iocomm_node_info": {
+      "fields": [
+        {
+          "name": "node_id",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "name",
+          "type": "const char*"
+        },
+        {
+          "name": "name_len",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "endpoint_count",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "endpoints",
+          "type": "const iocomm_endpoint_info*"
+        }
+      ]
+    },
+    "iocomm_endpoint_info": {
+      "fields": [
+        {
+          "name": "name",
+          "type": "const char*"
+        },
+        {
+          "name": "name_len",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "transport",
+          "type": "const char*"
+        },
+        {
+          "name": "transport_len",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "addr",
+          "type": "const char*"
+        },
+        {
+          "name": "addr_len",
+          "type": "uint64_t",
+          "width_bits": 64
+        }
+      ]
+    },
+    "iocomm_peer_info": {
+      "fields": [
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "peer_node_id",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "address",
+          "type": "iocomm_slice"
+        }
+      ]
+    },
+    "iocomm_discovery_event": {
+      "fields": [
+        {
+          "name": "kind",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "node",
+          "type": "iocomm_node_info"
+        }
+      ]
+    },
+    "iocomm_audit_record": {
+      "fields": [
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "kind",
+          "type": "uint32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "seq",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "ts_wall_ns",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "subject",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "detail",
+          "type": "uint64_t",
+          "width_bits": 64
+        },
+        {
+          "name": "result",
+          "type": "int32_t",
+          "width_bits": 32
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "width_bits": 32
+        }
+      ]
+    }
+  }
+}

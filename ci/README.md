@@ -3,10 +3,9 @@
 本目录存放**构建期与设计期的自动化检查**。它不是产品的一部分——产品是 `iocomm` 这个 C ABI 库，
 当前尚未开始实现。
 
-> **现状（2026-11-19）**：仓库处于设计阶段，**没有源码、没有构建入口、没有 CI provider 配置**。
-> 本目录目前只有一项检查：AC-E6 的需求覆盖校验。`.github/workflows/` 的具体形态
-> 等到 M0（骨架）产出 Cargo 工作区后**按真实的 crate 结构重写**——现在写死一份只有文档检查的
-> workflow，M0 必然把它推倒。
+> **现状（2026-12-02）**：仓库进入 **M0 骨架**——已有 C ABI 头文件
+> `include/iocomm/iocomm.h`（C99 可编译，63 个导出函数）与两项检查：AC-E6 需求覆盖校验、
+> AC-127① 输出结构体冻结基线。Cargo 工作区与 `.github/workflows/` 尚未建——M0 后续产出。
 
 ---
 
@@ -14,9 +13,11 @@
 
 ```
 ci/
-├── README.md              # 本文件：CI 的当前状态与后续阶段规划
-├── check-ac-e6.py         # AC-E6 检查器（唯一部分，见下）
-└── ac-e6-exceptions.txt   # AC-E6 的显式豁免清单
+├── README.md                 # 本文件：CI 的当前状态与后续阶段规划
+├── check-ac-e6.py            # AC-E6 检查器（见下）
+├── ac-e6-exceptions.txt      # AC-E6 的显式豁免清单
+├── freeze-baseline-gen.py    # AC-127① 冻结基线生成器/校验器（见下）
+└── abi-freeze-baseline.json  # 10 个输出结构体的冻结布局基线（M0 首次生成并提交）
 ```
 
 后续阶段会在 `ci/` 下新增检查器与编排脚本（跨平台，不依赖 CI provider），并新建：
@@ -114,14 +115,51 @@ AC-P5 把 `FR-7.2` 写在判定里（「通过（覆盖 FR-7.2）」）。检查
 
 ---
 
+## 冻结基线检查器（AC-127①）
+
+**运行前提**：Python **3.9+**，无第三方依赖。
+
+```bash
+python ci/freeze-baseline-gen.py --write   # 生成/重写基线（M0 首次落头文件时；基线变更 = 人工闸）
+python ci/freeze-baseline-gen.py           # 校验：当前 include/ 头文件 vs 已提交基线（CI 默认）
+```
+
+**判据**：`docs/requirements.md` AC-127①——10 个**输出结构体**（`iocomm_message` /
+`peer_status` / `stats` / `monitor_stats` / `mon_record` / `node_info` / `endpoint_info` /
+`peer_info` / `discovery_event` / `audit_record`）的**字段名 / 顺序 / 声明类型 / 数组维度**
+逐项比对已提交的 `ci/abi-freeze-baseline.json`，任一差异即失败。新增字段须体现为新的 `*_v2`
+结构体（不计入本清单）；`iocomm_error` 不在冻结清单（AC-127③ 豁免）。
+
+**退出码**：`0` 一致；`1` 漂移（任一冻结结构体的字段名 / 顺序 / 类型 / 维度变化，或字段数变化）；
+`2` 检查器失效（找不到头文件 / 10 个冻结结构体缺一 / 解析出 0 字段 / 其他未预期异常）——
+不得当作通过。**新增一个不在冻结清单内的结构体**不影响本检查（它不在 `FROZEN_STRUCTS` 内），
+但**改动 / 删除**冻结清单内的结构体时，缺一会判 `2`、布局变化判 `1`。
+
+**为什么冻结输出结构体**：输出结构体的 `size` 是库**事后**写入的，宿主分配缓冲区时无从校验；
+靠「尾部追加 + minor+1」会让新库写越旧宿主的缓冲区（`iocomm_monitor_poll` / `snapshot_get` 的
+数组出参会逐条错位且不崩溃）。故只能整体冻结、新字段走新入口（c-abi.md §2 末注、§10）。
+
+**验证过它真的会失败**（2026-12-02 变异测试）：
+
+| 变异 | 结果 |
+|---|---|
+| 改字段名（`peer_node_id` → `peer_node_idd`） | FAIL，点名 `iocomm_peer_info[2]`，退出码 1 |
+| 改字段类型（`uint32_t size` → `uint64_t`） | FAIL，点名 `iocomm_message[0]` 宽度变化，退出码 1 |
+| 交换两个字段顺序（`peer_info` 的 `reserved0` / `peer_node_id`） | FAIL，点名 `[1]`/`[2]` 互换，退出码 1 |
+| 追加字段（`monitor_stats` 多一个 `emitted2`） | FAIL，`字段数 10 → 11`，退出码 1 |
+| 改名删掉一个冻结结构体（`audit_record`） | **退出码 2**（检查器失效，不静默通过） |
+| 还原后 | OK，10 个结构体 / 94 个字段，退出码 0 |
+
+---
+
 ## 后续阶段规划
 
 各阶段的 CI 归属对应 `docs/architecture.md` §10.1 的里程碑。**下表是规划，不是现状。**
 
 | 阶段 | 里程碑 | 要做什么 | 依赖 |
 |---|---|---|---|
-| **设计期（当前）** | — | AC-E6 覆盖校验 | 无 |
-| **M0 骨架** | M0 | 建 Cargo 工作区 → `ci/` 增 `cargo fmt --check` / `clippy` / `cargo test`；`workflow` 三平台矩阵（Linux x86_64 / Windows / ARM64 交叉）；`AC-P5` 的 C99 头文件编译 | 源码存在 |
+| **设计期** | — | AC-E6 覆盖校验 | 无 |
+| **M0 骨架（进行中）** | M0 | **已完成**：C ABI 头（AC-P5 编译、AC-95 导出函数↔矩阵完整性、AC-35①② 静态检查）、AC-127① 冻结基线。**待做**：建 Cargo 工作区（7 crate 划分）→ `ci/` 增 `cargo fmt --check` / `clippy` / `cargo test`；`workflow` 三平台矩阵（Linux x86_64 / Windows / ARM64 交叉）；AC-127② 跨编译单元一致性（随 `monitor_poll` 落地） | Cargo 工作区 |
 | **M1–M5** | M1–M5 | 按里程碑补对应验收的自动化入口；`AC-P5` 已在 M0 落入 | 各阶段产物 |
 | **M6 平台与加固** | M6 | 麒麟/UOS 实机、glibc 2.17 基线检查（`AC-E4` 的 `readelf`）、1000 轮连接/断开（`AC-E3`）、24 h soak（`AC-E5`） | 真机 |
 | **AC-E6 复核** | M6 | 本检查器在 CI 中作为**提交门禁**长期运行 | 无 |
@@ -130,11 +168,19 @@ AC-P5 把 `FR-7.2` 写在判定里（「通过（覆盖 FR-7.2）」）。检查
 
 | 项 | 卡在什么 |
 |---|---|
-| 三平台构建矩阵 | 没有 Cargo 工作区（M0 才建） |
-| `AC-P5`（C99 头文件编译） | 没有头文件 |
+| 三平台构建矩阵 | 没有 Cargo 工作区（M0 后续建） |
 | `AC-E4`（glibc 符号版本） | 没有产物 |
 | `AC-E5` / `AC-E3`（soak 与阈值） | 需要长稳运行环境；阈值须在首次 soak **执行前**写死 |
 | `NFR-7`（单库产物 ≤ 数 MB） | 没有产物 |
+| `AC-E7`（离线 `cargo build --frozen` / 产物大小阈值 / `cargo-deny licenses`，归 M0） | 三项均需 Cargo 工作区与产物；① `cargo vendor` + 断网 `--frozen` 与 ③ `cargo-deny` 还依赖本机工具链就绪（当前 `cargo-deny` 未安装）——属环境前置，产物就绪后即可执行 |
+| `AC-35③`（cdylib 导出符号仅 `iocomm_*`） | 需要 cdylib 产物（M0 后续建 crate 后取 `nm -D` / `dumpbin`） |
+
+> **已完成（M0，2026-12-02）**：`AC-P5`（头文件 `gcc -std=c99` / `g++ -std=c++17` 各编译一次）、
+> `AC-35①②`、`AC-127①`（冻结基线）、`AC-95`（头文件 63 个导出函数全部命中 §3.2.1 矩阵、9 个无错误通道函数豁免）。
+> **AC-35① 判据口径**：原文是「所有句柄最终 typedef 为 `uint64_t`，声明中无 **`void*` 句柄**」——
+> 限定词是「句柄」。本头文件六类对象句柄（`iocomm_runtime_t` 等）均为 `uint64_t`；
+> 回调的 `void* user` 与 `log_user` / `audit_user` 是**用户上下文指针**（非对象句柄，与 c-abi.md §1
+> 「C ABI 中不出现任何 `void*` 型**对象**」一致），不计入本判据。② 指声明部分无 `long` / `size_t` / `bool`（已过）。
 
 ---
 
