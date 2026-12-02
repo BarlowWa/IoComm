@@ -10,6 +10,7 @@
 
 pub mod clock;
 pub mod error;
+pub mod event_loop;
 pub mod handle;
 pub mod label;
 
