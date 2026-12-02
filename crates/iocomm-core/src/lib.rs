@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod clock;
 pub mod error;
 pub mod handle;
 pub mod label;
