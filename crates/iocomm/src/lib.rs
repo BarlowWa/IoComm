@@ -6,4 +6,5 @@
 //! M0 阶段：仅建立 crate 骨架。门面在 M1 起随 inproc 闭环逐步落地。
 #![deny(unsafe_code)]
 
+pub mod endpoint;
 pub mod runtime;

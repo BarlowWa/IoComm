@@ -24,12 +24,16 @@
 //! ## 本增量范围（用户裁定的切片）
 //!
 //! **已实现**：配置校验 / 默认值、三态状态机、manual 下 loop 线程记录与 `WOULD_DEADLOCK`、集成 `EventLoop` 的
-//! `run_once` / `run_for` / `wakeup`、label 申请/释放、显式 `node_id`/`node_name`、`reconfigure`（骨架语义）、`destroy`。
+//! `run_once` / `run_for` / `wakeup`、label 申请/释放、显式 `node_id`/`node_name`、`reconfigure`（骨架语义）、`destroy`、
+//! **端点对象句柄表**（`endpoint_create` / `endpoint_destroy` / `endpoint_count` / `endpoint_name`；
+//! `max_handles` 准入 AC-84、跨 Runtime 标签隔离 AC-129① —— Runtime 本身不占名额）。
 //!
 //! **未覆盖（推迟到后续增量，调用方勿据本条认为已实现）**：
 //! - **owned 模式 IO 线程**（AC-83）：`driver_mode == Owned` 在本骨架返回 [`ErrorCode::NotSupported`]。
 //! - **自动 `node_id` 文件派生**（AC-115）：`node_id == 0` 返回 `INVALID_ARGUMENT`（显式配置是唯一入口）。
-//! - **句柄表对象管理**（AC-84 / AC-129①）：endpoint/conn/… 对象与跨 Runtime 标签隔离随这些对象类型落地。
+//! - **端点的其余对象操作**：真正 bind 监听、`endpoint_local_addr`、`endpoint_lookup`/`get`/`name_state`（AC-89）、
+//!   同进程同名 `ALREADY_EXISTS`、跨进程 `CONFLICT`、`publish_local`，以及 conn/subscription/snapshot/monitor
+//!   其余四类对象——随传输与发现子系统落地（见 [`crate::endpoint`] 的未覆盖项）。
 //! - **`stop` / `drain` 的在途等待**：现无异步在途操作，`stop` 不产生 `TIMEOUT`、`drain` 恒 `OK`
 //!   （接入在途计数后：`stop` 超过 `timeout_ms` → `TIMEOUT`、manual `drain` 有在途 → `WOULD_BLOCK`）。
 //! - **`reconfigure` 的跨线程异步生效**：骨架仅同步改本对象持有的 [`TuneConfig`]，未投递 loop。
@@ -42,8 +46,10 @@ use std::thread::{self, ThreadId};
 use iocomm_core::clock::{Clock, SystemClock};
 use iocomm_core::error::ErrorCode;
 use iocomm_core::event_loop::{ControlHandle, EventLoop};
-use iocomm_core::handle::MAX_HANDLES;
+use iocomm_core::handle::{HandleTable, Kind, MAX_HANDLES};
 use iocomm_core::label::{self, LabelAllocator};
+
+use crate::endpoint::{Endpoint, EndpointConfig};
 
 // ── 默认值与界限（c-abi §6.0；0 = 用默认值，非 0 须落在给定区间）──
 const DEFAULT_SEND_QUEUE_MAX: u32 = 1024;
@@ -100,7 +106,7 @@ pub struct RuntimeConfig {
     pub node_name: String,
     /// 驱动模式。本骨架仅 `Manual`。
     pub driver_mode: DriverMode,
-    /// 五类对象句柄上限；`0` = 默认 4096，上限 [`MAX_HANDLES`]（对象管理推迟，此处仅校验）。
+    /// 五类对象句柄上限；`0` = 默认 4096，上限 [`MAX_HANDLES`]。**Runtime 本身不占此名额**（它是句柄表的主人）。
     pub max_handles: u32,
     /// 初始可调值（队列 / 消息尺寸）。`0` 成员按默认值解析。
     pub tune: TuneConfig,
@@ -310,6 +316,8 @@ pub struct Runtime {
     ev: EventLoop<()>,
     tune: TuneConfig,
     alloc: &'static LabelAllocator,
+    /// 五类对象句柄表（本骨架仅 endpoint 一类）。**Runtime 本身不占此表**（它是表的主人）。
+    objects: HandleTable<Endpoint>,
 }
 
 impl Runtime {
@@ -349,6 +357,8 @@ impl Runtime {
 
         let ev = EventLoop::new(clock).map_err(|_| ErrorCode::Internal)?;
         let label = alloc.acquire().ok_or(ErrorCode::ResourceExhausted)?;
+        // max_handles：0 → HandleTable 默认（4096），已校验 ≤ MAX_HANDLES。
+        let objects = HandleTable::new(label, config.max_handles)?;
         let shared = Arc::new(RuntimeShared::new(
             label,
             config.node_id,
@@ -360,6 +370,7 @@ impl Runtime {
             ev,
             tune,
             alloc,
+            objects,
         })
     }
 
@@ -416,6 +427,50 @@ impl Runtime {
     /// 唤醒 loop（参见 [`RuntimeShared::wakeup`]）。
     pub fn wakeup(&self) -> ErrorCode {
         self.shared.wakeup()
+    }
+
+    /// 创建本地端点，返回其句柄。
+    ///
+    /// 句柄由本 Runtime 的句柄表分配（含本 Runtime 标签）；`max_handles` 是**五类对象合计**的准入上限，
+    /// **不占 Runtime 名额**（AC-84）。
+    ///
+    /// # Errors
+    /// - `Closed`：`Stopped` 下（写操作）；
+    /// - 端点配置校验失败：`InvalidArgument` / `NotSupported`（见 [`Endpoint::from_config`]）；
+    /// - `ResourceExhausted`：句柄表已达 `max_handles`。
+    pub fn endpoint_create(&mut self, cfg: &EndpointConfig) -> Result<u64, ErrorCode> {
+        if self.shared.state() == RuntimeState::Stopped {
+            return Err(ErrorCode::Closed);
+        }
+        let ep = Endpoint::from_config(cfg)?;
+        self.objects.insert(Kind::Endpoint, ep)
+    }
+
+    /// 销毁端点（释放其句柄名额、代际 +1，旧句柄失效）。
+    ///
+    /// # Errors
+    /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类非 endpoint。
+    pub fn endpoint_destroy(&mut self, handle: u64) -> ErrorCode {
+        match self.objects.remove(handle, Kind::Endpoint) {
+            Ok(_) => ErrorCode::Ok,
+            Err(e) => e,
+        }
+    }
+
+    /// 当前存活端点数（无错误通道，对齐 c-abi `endpoint_count`）。
+    pub fn endpoint_count(&self) -> u32 {
+        self.objects.live()
+    }
+
+    /// 取端点名（按句柄与 `Kind::Endpoint` 校验）。
+    ///
+    /// # Errors
+    /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类不符。
+    pub fn endpoint_name(&self, handle: u64) -> Result<&str, ErrorCode> {
+        self.objects
+            .get(handle, Kind::Endpoint)
+            .map(Endpoint::name)
+            .map_err(ErrorCode::from)
     }
 
     /// 驱动一轮 loop（manual；首次调用记录 loop 线程）。语义对齐 C ABI `run_once`：
@@ -718,5 +773,92 @@ mod tests {
         assert_eq!(shared.wakeup(), ErrorCode::StaleHandle);
         assert_eq!(shared.stop(0), ErrorCode::StaleHandle);
         assert_eq!(shared.start(), ErrorCode::StaleHandle);
+    }
+
+    // ── 句柄表集成：端点对象管理（AC-84 / AC-129①）──
+
+    fn ep_cfg(name: &str) -> EndpointConfig {
+        EndpointConfig {
+            name: name.to_string(),
+            ..EndpointConfig::default()
+        }
+    }
+
+    #[test]
+    fn max_handles_admission_runtime_not_counted() {
+        // AC-84：max_handles = 1 时首个 endpoint_create 成功、第二个 RESOURCE_EXHAUSTED；
+        // Runtime 本身不占名额（否则首个就会失败）。
+        let mut c = valid();
+        c.max_handles = 1;
+        let mut rt = make(c, leak_alloc()).unwrap();
+        assert_eq!(rt.endpoint_count(), 0);
+        let ep = rt.endpoint_create(&ep_cfg("a")).expect("首个端点应成功");
+        assert_eq!(rt.endpoint_count(), 1);
+        assert_eq!(
+            rt.endpoint_create(&ep_cfg("b")),
+            Err(ErrorCode::ResourceExhausted),
+            "第二个应 RESOURCE_EXHAUSTED"
+        );
+        // 销毁后释放名额，可再建。
+        assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_count(), 0);
+        assert!(rt.endpoint_create(&ep_cfg("c")).is_ok());
+    }
+
+    #[test]
+    fn handle_carries_runtime_label_enables_cross_runtime_isolation() {
+        // AC-129①：A 的句柄带上 A 的标签；在 B 上校验一律失败、且 B 的状态不变。
+        let a = leak_alloc();
+        let mut ra = make(valid(), a).unwrap();
+        let mut rb = make(valid(), a).unwrap();
+        assert_ne!(ra.label(), rb.label());
+        let ep = ra.endpoint_create(&ep_cfg("a-ep")).unwrap(); // A 的 index=1
+                                                               // 关键：B 也建一个端点，使其 index=1 槽被占用（与 A 的句柄同 index、同代际、同种类）。
+                                                               // 这样把 A 的句柄传给 B 时，索引/代际/种类三项都命中，**标签是唯一能拦下它的守卫**——
+                                                               // 否则若 B 无同索引槽，`locate` 会先在 `slots.get()` 处返回，标签维度得不到检验（区分度缺口）。
+        let _b_ep = rb.endpoint_create(&ep_cfg("b-ep")).unwrap();
+        let b_before = rb.endpoint_count();
+
+        // 在 B 上：销毁 / 取名对 A 的句柄都应 STALE_HANDLE（仅标签不符能触发），且 B 状态不变。
+        assert_eq!(rb.endpoint_destroy(ep), ErrorCode::StaleHandle);
+        assert_eq!(rb.endpoint_name(ep), Err(ErrorCode::StaleHandle));
+        assert_eq!(
+            rb.endpoint_count(),
+            b_before,
+            "B 的对象状态不应被 A 的句柄改变"
+        );
+
+        // 对照：同一句柄在 A 上正常工作；B 自己的句柄在 B 上也正常。
+        assert_eq!(ra.endpoint_name(ep), Ok("a-ep"));
+        assert_eq!(rb.endpoint_name(_b_ep), Ok("b-ep"));
+    }
+
+    #[test]
+    fn endpoint_lifecycle_and_errors() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        assert_eq!(rt.start(), ErrorCode::Ok);
+        let ep = rt.endpoint_create(&ep_cfg("ep")).unwrap();
+        assert_eq!(rt.endpoint_name(ep), Ok("ep"));
+        // 销毁后旧句柄失效；重复销毁 → STALE_HANDLE。
+        assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_name(ep), Err(ErrorCode::StaleHandle));
+        assert_eq!(rt.endpoint_destroy(ep), ErrorCode::StaleHandle);
+        // 非法配置 → INVALID_ARGUMENT，不占名额。
+        assert_eq!(
+            rt.endpoint_create(&EndpointConfig::default()), // 空名
+            Err(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(rt.endpoint_count(), 0);
+    }
+
+    #[test]
+    fn endpoint_create_closed_when_stopped() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        assert_eq!(rt.stop(0), ErrorCode::Ok);
+        assert_eq!(
+            rt.endpoint_create(&ep_cfg("ep")),
+            Err(ErrorCode::Closed),
+            "Stopped 下创建端点是写操作 → CLOSED"
+        );
     }
 }
