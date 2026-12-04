@@ -77,10 +77,21 @@ impl RoundResult {
 ///
 /// 由 [`EventLoop::control`] 取得。持有它即可在**其它线程**上安全地向 loop 投递工作——这是
 /// `runtime_wakeup` / `*_async` / `reconfigure` 的底层机制（§3.3「是（内部投递到 loop）」）。
-#[derive(Clone)]
 pub struct ControlHandle<C> {
     waker: Arc<Waker>,
     tasks: TaskQueue<C>,
+}
+
+// 手写 `Clone`：与 `#[derive(Clone)]` 等价（两字段都是 `Arc`），但**不要求 `C: Clone`**——
+// 句柄共享的是投递队列本身，与业务上下文 `C` 是否可克隆无关。`C` 为大对象（如 Runtime 的对象表）时
+// derive 会错误地强加 `C: Clone`，故手写。
+impl<C> Clone for ControlHandle<C> {
+    fn clone(&self) -> Self {
+        Self {
+            waker: Arc::clone(&self.waker),
+            tasks: Arc::clone(&self.tasks),
+        }
+    }
 }
 
 impl<C> ControlHandle<C> {

@@ -3,26 +3,38 @@
 //! 端点分两类（c-abi §5.1c 四格组合，唯一权威）：
 //! - **纯出站**：`listen_transport` 与 `listen_addr` 均空——只作 `connect*` 的宿主与 `endpoint_send` 扇出，
 //!   不监听；
-//! - **监听**：两者都给——按 transport 校验地址格式后监听（本骨架尚不真正 bind，见下「未覆盖」）。
+//! - **监听**：两者都给——按 transport 校验地址格式后监听。
 //!
 //! 端点名是**远端可寻址身份**，受 §5.1a 格式约束（1–255 字节、无 NUL、无空 `/` 段、合法 UTF-8）。
 //!
+//! ## inproc 监听（已接线，M1）
+//!
+//! `transport == "inproc"` 的监听端点由 [`crate::runtime::Runtime::endpoint_create`] 注册进程内 `listen_addr`
+//! 名字与路由，并把运行期状态挂到 [`InprocEndpoint`]（名字凭据 + accept 回调 + 路由凭据 + 入站容量）。
+//! `publish_local=1` + inproc → `INVALID_ARGUMENT`（§5.1b）。
+//!
 //! ## 未覆盖（推迟到后续增量）
 //!
-//! - **真正 bind 监听 socket**：本骨架只做参数校验并登记对象，不打开 socket / 不监听。绑定与监听随
-//!   `Transport` 落地（inproc / tcp / …）。
-//! - **`listen_addr` 的 per-transport 格式校验**：规则 4 要求「传输名合法但地址非法 → `INVALID_ARGUMENT`」，
-//!   地址格式随 transport 而变（`"0.0.0.0:0"` / unix 路径 / 管道名 / inproc 名），须 socket 域知识，推迟到 bind 时。
-//!   本骨架：合法传输名即接受地址，非法传输名 → `NOT_SUPPORTED`（规则「未知传输优先于地址格式」仍成立）。
-//! - **同进程同名端点 `ALREADY_EXISTS` / 跨进程 `CONFLICT`**（AC-89）：需要名字索引与跨进程名字锁，推迟。
-//! - **`publish_local = 1`（inproc 上 → `INVALID_ARGUMENT`）**：发现子系统未落地，推迟。
+//! - **tcp / unix / pipe 的真正 bind 监听**：仅做参数校验并登记对象，不打开 socket / 不监听（随各自 `Transport` 落地）。
+//! - **`listen_addr` 的 per-transport 格式校验**（tcp / unix / pipe）：地址格式随 transport 而变，推迟到 bind 时。
+//!   本骨架：合法传输名即接受地址（inproc 名字由 `connect` 时校验），非法传输名 → `NOT_SUPPORTED`。
+//! - **同进程同名端点 `ALREADY_EXISTS` / 跨进程 `CONFLICT`**（AC-89）：需要跨进程名字锁，推迟。
 //! - **端点级队列参数接线**（`queue_limit` / `queue_budget_bytes`）：`queue_budget_bytes` 现仅做范围校验、
 //!   校验后丢弃；`queue_limit` 完全不使用。二者所需队列子系统未落地，暂为占位字段。
 
 use iocomm_core::error::ErrorCode;
+use iocomm_transport::inproc::InprocListener;
+
+use crate::inproc_route::RouteGuard;
+
+/// accept 回调类型：`(local_ep 句柄, inbound conn 句柄, peer_node_id)`，在监听端点所属 Runtime 的 loop 线程上调用。
+pub(crate) type AcceptCb = Box<dyn Fn(u64, u64, u64) + Send>;
 
 /// 端点名长度上限（字节，§5.1a）。
 pub const MAX_ENDPOINT_NAME_BYTES: usize = 255;
+
+/// 进程内传输名（c-abi §5.1b）。跨 endpoint / runtime 复用，故取命名常量而非散落字面量。
+pub(crate) const TRANSPORT_INPROC: &str = "inproc";
 
 /// 端点的监听规格（非纯出站时存在）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +45,47 @@ pub struct ListenSpec {
     pub addr: String,
 }
 
-/// 已登记端点对象（句柄表 `HandleTable<Endpoint>` 的元素）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// inproc 监听端点的运行时状态（`transport == "inproc"` 且监听时存在）。
+///
+/// 由 [`crate::runtime::Runtime::endpoint_create`] 构造并挂到 [`Endpoint`] 上；随端点句柄存活，**Drop 即释放**：
+/// `listener` 释放进程内 `listen_addr` 名字（§5.1b / FR-3.6），`route_guard` 注销进程级路由。
+pub(crate) struct InprocEndpoint {
+    /// 持有 `listen_addr` 名字的 RAII 凭据（drop 释放名字）。
+    #[allow(dead_code)] // RAII：仅为 Drop 副作用而持有
+    pub listener: InprocListener,
+    /// 监听地址（= 注册的进程内名字）。
+    pub addr: String,
+    /// accept 回调（`endpoint_accept` 安装）；入站连接交付时在**本端点所属 Runtime 的 loop 线程**上调用。
+    pub accept_cb: Option<AcceptCb>,
+    /// 路由注册凭据（drop 注销进程级路由表）。
+    #[allow(dead_code)] // RAII：仅为 Drop 副作用而持有
+    pub route_guard: RouteGuard,
+}
+
+impl std::fmt::Debug for InprocEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InprocEndpoint")
+            .field("addr", &self.addr)
+            .field("has_accept_cb", &self.accept_cb.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 已登记端点对象（句柄表 `HandleTable<Object>::Endpoint` 的元素）。
 pub struct Endpoint {
     name: String,
     listen: Option<ListenSpec>,
+    inproc: Option<InprocEndpoint>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("name", &self.name)
+            .field("listen", &self.listen)
+            .field("inproc", &self.inproc)
+            .finish()
+    }
 }
 
 impl Endpoint {
@@ -49,6 +97,21 @@ impl Endpoint {
     /// 监听规格；`None` = 纯出站端点。
     pub fn listen(&self) -> Option<&ListenSpec> {
         self.listen.as_ref()
+    }
+
+    /// inproc 运行时状态；`None` = 非 inproc 监听端点。
+    pub(crate) fn inproc(&self) -> Option<&InprocEndpoint> {
+        self.inproc.as_ref()
+    }
+
+    /// inproc 运行时状态（可变；`conn_subscribe` / accept 回调安装用）。
+    pub(crate) fn inproc_mut(&mut self) -> Option<&mut InprocEndpoint> {
+        self.inproc.as_mut()
+    }
+
+    /// 挂接 inproc 运行时状态（由 `Runtime::endpoint_create` 在名字/路由注册成功后调用）。
+    pub(crate) fn set_inproc(&mut self, ip: InprocEndpoint) {
+        self.inproc = Some(ip);
     }
 }
 
@@ -71,6 +134,9 @@ pub struct EndpointConfig {
     /// 端点队列字节预算；`0` = 用 Runtime 值。**本骨架仅做范围校验（非 0 须 ≥ 1 KiB），校验后丢弃、不落入
     /// [`Endpoint`]**——队列子系统落地后再接线。
     pub queue_budget_bytes: u64,
+    /// 是否参与发现通告。**`true` 仅对 inproc 非法**：`publish_local=1` + `"inproc"` → `INVALID_ARGUMENT`
+    /// （§5.1b / FR-3.9，inproc 不参与发现，不做静默空操作）。
+    pub publish_local: bool,
 }
 
 /// `Option<String>` 的「空」判定：`None` 与 `Some("")` 都算空（对齐 c-abi「NULL 与 len==0 都算空」）。
@@ -136,8 +202,12 @@ fn validate_queue_budget(bytes: u64) -> Result<(), ErrorCode> {
 impl Endpoint {
     /// 从配置构造并校验端点对象。所有判定发生在登记之前（失败不留下半登记，c-abi §5.1c）。
     ///
+    /// 返回值**不含 inproc 运行时状态**（名字/路由注册与 accept 回调由 `Runtime::endpoint_create` 在名字
+    /// 注册成功后另行挂接）——本函数只做纯校验与形态构造。
+    ///
     /// # Errors
-    /// - `InvalidArgument`：名字非法、`listen_transport`/`listen_addr` 半给、队列预算非 0 且 < 1 KiB；
+    /// - `InvalidArgument`：名字非法、`listen_transport`/`listen_addr` 半给、队列预算非 0 且 < 1 KiB、
+    ///   `publish_local` + `"inproc"`（§5.1b）；
     /// - `NotSupported`：未知传输名。
     pub fn from_config(cfg: &EndpointConfig) -> Result<Self, ErrorCode> {
         validate_endpoint_name(&cfg.name)?;
@@ -155,9 +225,18 @@ impl Endpoint {
             }),
             _ => return Err(ErrorCode::InvalidArgument),
         };
+        // inproc 不参与发现：publish_local + inproc → INVALID_ARGUMENT（§5.1b / FR-3.9）。
+        if cfg.publish_local
+            && listen
+                .as_ref()
+                .is_some_and(|l| l.transport == TRANSPORT_INPROC)
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
         Ok(Self {
             name: cfg.name.clone(),
             listen,
+            inproc: None,
         })
     }
 }

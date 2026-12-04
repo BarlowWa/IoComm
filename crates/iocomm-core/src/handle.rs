@@ -151,6 +151,19 @@ impl<O> HandleTable<O> {
         self.live
     }
 
+    /// 统计指定种类的存活对象数（按占用槽的 `kind` 过滤）。
+    ///
+    /// 用于「端点与连接共用一张表」时按种取数——例如 `endpoint_count` 不能直接返回 [`live`](Self::live)，
+    /// 否则会把连接一并计入。
+    pub fn count(&self, kind: Kind) -> u32 {
+        // 窄化证明：结果 ≤ slots.len() ≤ max_handles+1 ≤ MAX_INDEX+1 < 2^32（`new` 已保证 max_handles ≤ MAX_HANDLES=MAX_INDEX），故 `as u32` 无损。
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|s| s.object.is_some() && s.kind == kind)
+            .count() as u32
+    }
+
     /// 插入对象，返回其句柄。超 `max_handles` → `ResourceExhausted`。
     ///
     /// 优先复用第一个空闲槽（代际沿用其「已 +1」的值）；否则追加新槽（代际从 1 起）。
@@ -391,5 +404,24 @@ mod tests {
             HandleTable::<u32>::new(1, MAX_HANDLES + 1).err(),
             Some(E::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn count_filters_by_kind() {
+        // 端点与连接同表时，按种取数互不串扰——live() 是总数，count(kind) 只数该种。
+        let mut t = table(1, 0);
+        t.insert(Kind::Endpoint, 1).unwrap();
+        t.insert(Kind::Endpoint, 2).unwrap();
+        let c = t.insert(Kind::Conn, 3).unwrap();
+        assert_eq!(t.live(), 3);
+        assert_eq!(t.count(Kind::Endpoint), 2);
+        assert_eq!(t.count(Kind::Conn), 1);
+        assert_eq!(t.count(Kind::Monitor), 0);
+        // 销毁一个端点后，只该种的计数下降。
+        let e = t.insert(Kind::Endpoint, 4).unwrap();
+        t.remove(e, Kind::Endpoint).unwrap();
+        assert_eq!(t.count(Kind::Endpoint), 2);
+        assert_eq!(t.count(Kind::Conn), 1);
+        let _ = c;
     }
 }

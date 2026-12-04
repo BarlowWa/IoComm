@@ -7,4 +7,5 @@
 #![deny(unsafe_code)]
 
 pub mod endpoint;
+mod inproc_route;
 pub mod runtime;

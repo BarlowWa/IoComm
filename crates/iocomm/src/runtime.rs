@@ -31,15 +31,23 @@
 //! **未覆盖（推迟到后续增量，调用方勿据本条认为已实现）**：
 //! - **owned 模式 IO 线程**（AC-83）：`driver_mode == Owned` 在本骨架返回 [`ErrorCode::NotSupported`]。
 //! - **自动 `node_id` 文件派生**（AC-115）：`node_id == 0` 返回 `INVALID_ARGUMENT`（显式配置是唯一入口）。
-//! - **端点的其余对象操作**：真正 bind 监听、`endpoint_local_addr`、`endpoint_lookup`/`get`/`name_state`（AC-89）、
-//!   同进程同名 `ALREADY_EXISTS`、跨进程 `CONFLICT`、`publish_local`，以及 conn/subscription/snapshot/monitor
-//!   其余四类对象——随传输与发现子系统落地（见 [`crate::endpoint`] 的未覆盖项）。
-//! - **`stop` / `drain` 的在途等待**：现无异步在途操作，`stop` 不产生 `TIMEOUT`、`drain` 恒 `OK`
-//!   （接入在途计数后：`stop` 超过 `timeout_ms` → `TIMEOUT`、manual `drain` 有在途 → `WOULD_BLOCK`）。
+//! - **端点与连接的其余对象**：tcp/unix/pipe 传输（`connect` → `NOT_SUPPORTED`）、`endpoint_local_addr`、
+//!   `endpoint_lookup`/`get`/`name_state`（AC-89）、`endpoint_subscribe`/`endpoint_recv`/扇出 `endpoint_send`、
+//!   `conn_retain`/inbound 借用句柄/自动回收（§5.2）、`connect_async`、以及 conn/subscription/snapshot/monitor
+//!   其余对象——随各自子系统落地。
+//! - **发送队列 / 溢出策略**（§6.1）：`conn_send` 直接写对端接收队列（完成点 = 写入接收队列，§5.1b）；
+//!   接收队列满时 `WouldBlock` 直接上抛调用方，**无发送方发送队列暂存**。端点共享发送队列、四种溢出策略、
+//!   `queue_dropped` 打点随「队列子系统」增量落地。
+//! - **断开排空窗口 / 事件 / 重连**（FR-3.12 / §5.1b）：仅由通道 `Disconnected` 自然传播（一侧 drop → 另一侧
+//!   `conn_recv`/排空后观测）；不实现 `connected=FALSE` 推送、条件事件、`conn_destroy` 精确取消。
+//! - **单条消息分帧 / 整帧大小校验**：`conn_send` 以 **payload 长度**对 `max_message_size` 判定（AC-82 的
+//!   `TOO_LARGE`），帧头 56 B 的「整帧」口径随 wire-format 落地。
+//! - **`stop` / `drain` 的在途等待**：现无异步在途操作，`stop` 不产生 `TIMEOUT`、`drain` 恒 `OK`。
 //! - **`reconfigure` 的跨线程异步生效**：骨架仅同步改本对象持有的 [`TuneConfig`]，未投递 loop。
 //! - **`destroy` 的 loop 线程强制与 `on_done(CANCELLED)` 冲刷**：现无回调可冲刷。
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
@@ -48,8 +56,159 @@ use iocomm_core::error::ErrorCode;
 use iocomm_core::event_loop::{ControlHandle, EventLoop};
 use iocomm_core::handle::{HandleTable, Kind, MAX_HANDLES};
 use iocomm_core::label::{self, LabelAllocator};
+use iocomm_transport::inproc::{
+    self, Capacity, ChannelReceiver, ChannelSender, InprocListener, RecvOutcome, Waker,
+};
 
-use crate::endpoint::{Endpoint, EndpointConfig};
+use crate::endpoint::{Endpoint, EndpointConfig, InprocEndpoint};
+use crate::inproc_route;
+
+// ── loop 上下文：对象表 + 收发排空（`EventLoop<RuntimeObjects>` 的 `C`）──
+//
+// 对象表迁入 loop 上下文，使**跨 Runtime 投递的任务**（经对方 `ControlHandle::spawn`）在**目标 loop 线程**
+// 上安全访问其对象表、无锁——这是 inproc「接收回调绝不在发送者调用栈内」（AC-80）的落点。
+
+/// 一条连接在本 Runtime 内的收发两半（持有通道两端 + 接收回调）。
+struct Conn {
+    /// 发往对端（写入对端接收队列；对端消失后 `try_send` → `Disconnected`）。
+    send: ChannelSender,
+    /// 收对端回发（对端消失后先排空、再 `Disconnected`）。
+    recv: ChannelReceiver,
+    /// 本连接接收队列在本 Runtime 的排空标识（`recv_index` 的反向键）。
+    recv_id: u64,
+    /// 接收回调（`conn_subscribe` 设置）；`Some` 时排空任务逐条回调，`None` 时留给 `conn_recv`。
+    recv_cb: Option<Box<dyn Fn(Vec<u8>) + Send>>,
+    /// 对端 Runtime 的 node_id（inproc 同地址空间直接读取；供将来 `conn_peer`/诊断读取）。
+    #[allow(dead_code)]
+    peer_node_id: u64,
+}
+
+/// 句柄表元素：端点 + 连接（五类对象合计准入，AC-84）。
+enum Object {
+    Endpoint(Endpoint),
+    Conn(Conn),
+}
+
+/// 一个 Runtime 的对象状态，作为其 [`EventLoop`] 的上下文 `C`。
+pub(crate) struct RuntimeObjects {
+    objects: HandleTable<Object>,
+    /// `recv_id → conn 句柄`：排空任务据此定位「该排空谁的接收队列」。
+    recv_index: HashMap<u64, u64>,
+    /// `recv_id` 自增分配器（仅本 Runtime 内定位，跨 Runtime 不混用编号）。
+    next_recv_id: u64,
+}
+
+impl RuntimeObjects {
+    fn new(label: u32, max_handles: u32) -> Result<Self, ErrorCode> {
+        Ok(Self {
+            objects: HandleTable::new(label, max_handles)?,
+            recv_index: HashMap::new(),
+            next_recv_id: 1,
+        })
+    }
+
+    fn alloc_recv_id(&mut self) -> u64 {
+        let id = self.next_recv_id;
+        self.next_recv_id = self.next_recv_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// 按句柄取连接（`&`）。句柄非 conn / 失效 → `StaleHandle`。
+    ///
+    /// `HandleTable::get(h, Kind::Conn)` 已按 Kind 守卫（槽 kind 不符先返回 `WrongKind`），故成功分支
+    /// 必为 `Object::Conn`；`_` 臂同时兜住「（不可达的）种类不符」与表错误。
+    fn conn(&self, handle: u64) -> Result<&Conn, ErrorCode> {
+        match self.objects.get(handle, Kind::Conn) {
+            Ok(Object::Conn(c)) => Ok(c),
+            _ => Err(ErrorCode::StaleHandle),
+        }
+    }
+
+    /// 按句柄取连接（`&mut`）。语义同 [`conn`](Self::conn)。
+    fn conn_mut(&mut self, handle: u64) -> Result<&mut Conn, ErrorCode> {
+        match self.objects.get_mut(handle, Kind::Conn) {
+            Ok(Object::Conn(c)) => Ok(c),
+            _ => Err(ErrorCode::StaleHandle),
+        }
+    }
+
+    /// 排空某连接的接收队列并逐条回调：**只有当该连接已设 `recv_cb` 时才取件**，先把队列取尽到本地、
+    /// 再逐条回调（回调期间不持 `objects` 可变借用）。
+    ///
+    /// 无 `recv_cb` 时**不动队列**——留给后续 `conn_subscribe` 的 `sync_drain` 或 `conn_recv` 拉取
+    /// （避免「取出又放回」的保序难题）。在 init 登记之前的早期唤醒会查不到 `recv_id`，此时静默返回
+    /// （`install_inbound` 末尾会再 drain 一次）。
+    pub(crate) fn drain_recv(&mut self, recv_id: u64) {
+        let Some(&conn_h) = self.recv_index.get(&recv_id) else {
+            return;
+        };
+        // 无回调：不消费，留给拉取/订阅补交。
+        let has_cb = matches!(
+            self.objects.get(conn_h, Kind::Conn),
+            Ok(Object::Conn(c)) if c.recv_cb.is_some()
+        );
+        if !has_cb {
+            return;
+        }
+        // 先取尽到本地（仅不可变借用通道：内部 `Arc+Mutex`）。
+        let mut drained = Vec::new();
+        if let Ok(Object::Conn(conn)) = self.objects.get(conn_h, Kind::Conn) {
+            loop {
+                match conn.recv.try_recv() {
+                    RecvOutcome::Item(m) => drained.push(m),
+                    RecvOutcome::Empty | RecvOutcome::Disconnected => break,
+                    // `RecvOutcome` 为 `#[non_exhaustive]`：未来变体按「停止排空」处理（保守，不丢已取的）。
+                    _ => break,
+                }
+            }
+        }
+        // 再逐条回调：可变借用仅持续「取回调」+「调用」；回调为 `Fn`，无法在此再调用其它 `&mut self` 方法。
+        for m in drained {
+            if let Ok(Object::Conn(c)) = self.objects.get_mut(conn_h, Kind::Conn) {
+                if let Some(cb) = c.recv_cb.as_ref() {
+                    cb(m);
+                }
+            }
+        }
+    }
+
+    /// 安装被连端的入站半：分配 `recv_id` → 登记 → `cell.store(recv_id)` → **立即 drain 一次** → 触发 accept。
+    ///
+    /// `cell.store` 先于内联 `drain`，二者构成「安装-数据」竞态的完整覆盖：写入方 waker 在 `store` 之后读 cell 即投
+    /// drain 接住；在 `store` 之前到达的数据则由内联 `drain` 接住。由连接方经本端 `ControlHandle::spawn` 在
+    /// **本 loop 线程**上调用。
+    pub(crate) fn install_inbound(
+        &mut self,
+        ep_handle: u64,
+        half: inproc::InboundHalf,
+        peer_node_id: u64,
+        cell: Arc<AtomicU64>,
+    ) {
+        let recv_id = self.alloc_recv_id();
+        let conn = Conn {
+            send: half.send,
+            recv: half.recv,
+            recv_id,
+            recv_cb: None,
+            peer_node_id,
+        };
+        let conn_h = match self.objects.insert(Kind::Conn, Object::Conn(conn)) {
+            Ok(h) => h,
+            // 句柄表满（N-19）：拒绝——丢弃入站半，连接方经通道 `Disconnected` 感知。
+            Err(_) => return,
+        };
+        self.recv_index.insert(recv_id, conn_h);
+        cell.store(recv_id, Ordering::SeqCst);
+        // 接住「安装前已到达」的数据（若已订阅则回调，否则留存）。
+        self.drain_recv(recv_id);
+        // 触发该端点的 accept 回调（在**本端点所属 Runtime 的 loop 线程**上）。
+        if let Ok(Object::Endpoint(ep)) = self.objects.get(ep_handle, Kind::Endpoint) {
+            if let Some(cb) = ep.inproc().and_then(|ip| ip.accept_cb.as_ref()) {
+                cb(ep_handle, conn_h, peer_node_id);
+            }
+        }
+    }
+}
 
 // ── 默认值与界限（c-abi §6.0；0 = 用默认值，非 0 须落在给定区间）──
 const DEFAULT_SEND_QUEUE_MAX: u32 = 1024;
@@ -183,6 +342,30 @@ fn validate_tune(t: &TuneConfig) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+// ── 通道 waker：接收队列「空→非空」时在目标 Runtime 的 loop 上投一个排空任务 ──
+
+/// 出站半接收队列的 waker：`recv_id` 已知，直接向 `ctl` 投 `drain_recv(recv_id)`。
+fn drain_waker(ctl: ControlHandle<RuntimeObjects>, recv_id: u64) -> Waker {
+    Arc::new(move || {
+        // 有意忽略 `spawn` 的 `io::Result`：唤醒仅为优化——任务已入队，manual 模式下下一轮 `poll_once`
+        // 步骤 1 仍会清空并执行它，故唤醒失败不丢数据。
+        let _ = ctl.spawn(move |ctx: &mut RuntimeObjects| ctx.drain_recv(recv_id));
+    })
+}
+
+/// 入站半接收队列的 waker：`recv_id` 由被连端在 `install_inbound` 内才分配，经共享 cell 解耦。
+///
+/// cell 未初始化（仍为 0）时不投——此时 `install_inbound` 末尾的内联 `drain_recv` 会接住已到达的数据。
+fn cell_drain_waker(ctl: ControlHandle<RuntimeObjects>, cell: Arc<AtomicU64>) -> Waker {
+    Arc::new(move || {
+        let id = cell.load(Ordering::SeqCst);
+        if id != 0 {
+            // 同 `drain_waker`：唤醒失败不影响数据（任务已入队，下一轮仍执行）。
+            let _ = ctl.spawn(move |ctx: &mut RuntimeObjects| ctx.drain_recv(id));
+        }
+    })
+}
+
 /// 跨线程控制面（`Send + Sync`）：状态机、唤醒、按状态迁移、只读查询。
 ///
 /// 经 [`Arc`] 与 [`Runtime`] 共享；`&self` 方法可在任意线程调用（c-abi §3.2.1）。
@@ -192,14 +375,19 @@ pub struct RuntimeShared {
     /// 首次 `run_once` / `run_for` 时记录（manual 模式；架构 §3.3）。之后不变。
     loop_thread: Mutex<Option<ThreadId>>,
     /// 跨线程唤醒 / 任务投递（`wakeup` 的底层；数据/控制任务经此）。
-    ctl: ControlHandle<()>,
+    ctl: ControlHandle<RuntimeObjects>,
     node_id: u64,
     node_name: Arc<str>,
     label: u32,
 }
 
 impl RuntimeShared {
-    fn new(label: u32, node_id: u64, node_name: String, ctl: ControlHandle<()>) -> Self {
+    fn new(
+        label: u32,
+        node_id: u64,
+        node_name: String,
+        ctl: ControlHandle<RuntimeObjects>,
+    ) -> Self {
         Self {
             state: AtomicU8::new(RuntimeState::Created.as_u8()),
             destroyed: AtomicBool::new(false),
@@ -313,11 +501,11 @@ impl RuntimeShared {
 /// [`control`](Self::control)。所有 `&self` 控制方法委托到 [`RuntimeShared`]。
 pub struct Runtime {
     shared: Arc<RuntimeShared>,
-    ev: EventLoop<()>,
+    ev: EventLoop<RuntimeObjects>,
+    /// loop 上下文：端点 + 连接对象表（由 `EventLoop` 在驱动时以 `&mut` 交给投递任务）。
+    ctx: RuntimeObjects,
     tune: TuneConfig,
     alloc: &'static LabelAllocator,
-    /// 五类对象句柄表（本骨架仅 endpoint 一类）。**Runtime 本身不占此表**（它是表的主人）。
-    objects: HandleTable<Endpoint>,
 }
 
 impl Runtime {
@@ -358,7 +546,7 @@ impl Runtime {
         let ev = EventLoop::new(clock).map_err(|_| ErrorCode::Internal)?;
         let label = alloc.acquire().ok_or(ErrorCode::ResourceExhausted)?;
         // max_handles：0 → HandleTable 默认（4096），已校验 ≤ MAX_HANDLES。
-        let objects = HandleTable::new(label, config.max_handles)?;
+        let ctx = RuntimeObjects::new(label, config.max_handles)?;
         let shared = Arc::new(RuntimeShared::new(
             label,
             config.node_id,
@@ -368,9 +556,9 @@ impl Runtime {
         Ok(Self {
             shared,
             ev,
+            ctx,
             tune,
             alloc,
-            objects,
         })
     }
 
@@ -379,8 +567,9 @@ impl Runtime {
         Arc::clone(&self.shared)
     }
 
-    /// 取得控制句柄（克隆；用于从任意线程投递控制任务 / 唤醒）。
-    pub fn control(&self) -> ControlHandle<()> {
+    /// 取得控制句柄（克隆；用于从任意线程投递控制任务 / 唤醒）。`pub(crate)`：仅供 crate 内 / 测试用。
+    #[allow(dead_code)] // 测试经它验证「任务投递 → 本轮 OK」「跨线程唤醒」
+    pub(crate) fn control(&self) -> ControlHandle<RuntimeObjects> {
         self.shared.ctl.clone()
     }
 
@@ -434,32 +623,265 @@ impl Runtime {
     /// 句柄由本 Runtime 的句柄表分配（含本 Runtime 标签）；`max_handles` 是**五类对象合计**的准入上限，
     /// **不占 Runtime 名额**（AC-84）。
     ///
+    /// `transport == "inproc"` 的监听端点会**注册进程内 `listen_addr` 名字与路由**（同进程重名 → `AlreadyExists`，
+    /// AC-81），随后可被 `connect` 解析。所有判定在注册之前完成，失败不留半登记（§5.1c）。
+    ///
     /// # Errors
     /// - `Closed`：`Stopped` 下（写操作）；
-    /// - 端点配置校验失败：`InvalidArgument` / `NotSupported`（见 [`Endpoint::from_config`]）；
+    /// - `InvalidArgument` / `NotSupported`：端点配置校验失败（见 [`Endpoint::from_config`]），
+    ///   或 `publish_local` + `inproc`、inproc 名字非法；
+    /// - `AlreadyExists`：同进程已有同名 inproc `listen_addr`（AC-81）；
     /// - `ResourceExhausted`：句柄表已达 `max_handles`。
     pub fn endpoint_create(&mut self, cfg: &EndpointConfig) -> Result<u64, ErrorCode> {
         if self.shared.state() == RuntimeState::Stopped {
             return Err(ErrorCode::Closed);
         }
         let ep = Endpoint::from_config(cfg)?;
-        self.objects.insert(Kind::Endpoint, ep)
+        // 监听规格（由 from_config 校验过四格组合；这里只看 inproc）。
+        let listen = ep.listen().map(|l| (l.transport.clone(), l.addr.clone()));
+
+        // 先插入对象（占句柄名额；失败即返回，无副作用），再为 inproc 监听挂接名字/路由。
+        let handle = self
+            .ctx
+            .objects
+            .insert(Kind::Endpoint, Object::Endpoint(ep))?;
+
+        if let Some((transport, addr)) = listen {
+            if transport == crate::endpoint::TRANSPORT_INPROC {
+                if let Err(e) = self.attach_inproc(handle, &addr) {
+                    // 回滚已插入的对象，保持 §5.1c「失败不留半登记」。
+                    // 有意忽略 remove 的 Result：句柄刚插入、此处以同 Kind 移除必成功。
+                    let _ = self.ctx.objects.remove(handle, Kind::Endpoint);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(handle)
+    }
+
+    /// 为 inproc 监听端点注册名字与路由并挂接运行期状态；失败时回滚（名字随之释放）。
+    fn attach_inproc(&mut self, handle: u64, addr: &str) -> Result<(), ErrorCode> {
+        inproc::validate_inproc_name(addr)?;
+        // 名字唯一性（同进程重名 → AlreadyExists，AC-81）。
+        let registration = inproc::global_name_table().register(addr)?;
+        let listener = InprocListener::new(addr.to_string(), registration);
+        // 随后注册路由（此时同名必不存在）。失败 → drop listener 释放名字。
+        let route = inproc_route::Route {
+            target: self.shared.ctl.clone(),
+            ep_handle: handle,
+            peer_node_id: self.shared.node_id(),
+            recv_cap: self.recv_capacity(),
+        };
+        let route_guard = match inproc_route::register(addr, route) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(listener);
+                return Err(e);
+            }
+        };
+        let ip = InprocEndpoint {
+            listener,
+            addr: addr.to_string(),
+            accept_cb: None,
+            route_guard,
+        };
+        if let Ok(Object::Endpoint(ep)) = self.ctx.objects.get_mut(handle, Kind::Endpoint) {
+            ep.set_inproc(ip);
+            Ok(())
+        } else {
+            // 不可达：句柄刚分配、仍为本端点。防御性回滚。
+            Err(ErrorCode::Internal)
+        }
+    }
+
+    /// 本 Runtime 的「单连接接收队列」容量（= `tune.recv_*`；§5.1b per-connection 无独立覆盖项）。
+    fn recv_capacity(&self) -> Capacity {
+        Capacity {
+            max_items: self.tune.recv_queue_max.max(1) as usize,
+            max_bytes: self.tune.queue_budget_bytes,
+        }
+    }
+
+    /// 安装 inproc 端点的 accept 回调（入站连接交付时在**本端点所属 Runtime 的 loop 线程**上调用）。
+    ///
+    /// 回调参数：`(local_ep 句柄, inbound conn 句柄, peer_node_id)`。
+    ///
+    /// # Errors
+    /// `StaleHandle`：端点句柄无效；`InvalidState`：端点不是 inproc 监听端点。
+    pub fn endpoint_accept(
+        &mut self,
+        ep: u64,
+        cb: impl Fn(u64, u64, u64) + Send + 'static,
+    ) -> ErrorCode {
+        match self.ctx.objects.get_mut(ep, Kind::Endpoint) {
+            Ok(Object::Endpoint(e)) => match e.inproc_mut() {
+                Some(ip) => {
+                    ip.accept_cb = Some(Box::new(cb));
+                    ErrorCode::Ok
+                }
+                None => ErrorCode::InvalidState,
+            },
+            // `locate` 已按 Kind 守卫（槽 kind 非 Endpoint → WrongKind），此臂实际不可达。
+            _ => ErrorCode::StaleHandle,
+        }
+    }
+
+    /// 建立 inproc 出站连接并返回连接句柄。
+    ///
+    /// **manual 约束**：`connect` 在该 Runtime 首次 `run_once` / `run_for` 之前调用（否则当前线程已是 loop
+    /// 线程 → `WouldDeadlock`，§5.2 manual 建连建议用 `connect_async`，本增量未实现）。
+    ///
+    /// # Errors
+    /// - `NotSupported`：`transport != "inproc"`（其余传输随各自子系统落地）；
+    /// - `StaleHandle`：`ep_owner` 非本 Runtime 的存活端点；
+    /// - `WouldDeadlock`：在 loop 线程上调用；
+    /// - `Disconnected`：`addr` 无对应监听端点；
+    /// - `ResourceExhausted`：句柄表已达 `max_handles`（无法分配连接句柄）；
+    /// - `Internal`：向目标 loop 投递安装任务失败。
+    pub fn connect(
+        &mut self,
+        ep_owner: u64,
+        transport: &str,
+        addr: &str,
+        _timeout_ms: u64,
+    ) -> Result<u64, ErrorCode> {
+        if transport != crate::endpoint::TRANSPORT_INPROC {
+            return Err(ErrorCode::NotSupported);
+        }
+        // ep_owner 必须是本 Runtime 的存活端点（§5.2 归属本地端点）。
+        self.ctx
+            .objects
+            .get(ep_owner, Kind::Endpoint)
+            .map_err(ErrorCode::from)?;
+        if self.shared.is_loop_thread() {
+            return Err(ErrorCode::WouldDeadlock);
+        }
+        let route = inproc_route::lookup(addr).ok_or(ErrorCode::Disconnected)?;
+
+        let out_recv_id = self.ctx.alloc_recv_id();
+        let out_cap = self.recv_capacity();
+        let inbound_id_cell = Arc::new(AtomicU64::new(0));
+        let out_waker = drain_waker(self.shared.ctl.clone(), out_recv_id);
+        let in_waker = cell_drain_waker(route.target.clone(), Arc::clone(&inbound_id_cell));
+        let (out_half, in_half) = inproc::pair(out_cap, route.recv_cap, out_waker, in_waker);
+
+        // 出站半先登记（已知 recv_id，无竞态）。
+        let conn = Conn {
+            send: out_half.send,
+            recv: out_half.recv,
+            recv_cb: None,
+            peer_node_id: route.peer_node_id,
+            recv_id: out_recv_id,
+        };
+        let conn_h = self.ctx.objects.insert(Kind::Conn, Object::Conn(conn))?;
+        self.ctx.recv_index.insert(out_recv_id, conn_h);
+
+        // 向目标 loop 投递「安装入站半」任务；失败则回滚本端出站半。
+        let node_id = self.shared.node_id();
+        let ep_handle = route.ep_handle;
+        let spawn = route.target.spawn(move |ctx: &mut RuntimeObjects| {
+            ctx.install_inbound(ep_handle, in_half, node_id, inbound_id_cell);
+        });
+        if spawn.is_err() {
+            self.ctx.recv_index.remove(&out_recv_id);
+            // 有意忽略 remove 的 Result：句柄刚插入、此处以同 Kind 移除必成功。
+            let _ = self.ctx.objects.remove(conn_h, Kind::Conn);
+            return Err(ErrorCode::Internal);
+        }
+        Ok(conn_h)
+    }
+
+    /// 为连接设置接收回调（设置后由排空任务逐条回调，与 `conn_recv` 二选一，§6.4）。
+    ///
+    /// 设置后**立即同步排空一次**，补交订阅前已到达的消息。
+    ///
+    /// # Errors
+    /// `StaleHandle`：非 conn 句柄/已失效。
+    pub fn conn_subscribe(
+        &mut self,
+        conn: u64,
+        cb: impl Fn(Vec<u8>) + Send + 'static,
+    ) -> ErrorCode {
+        let rid = match self.ctx.conn_mut(conn) {
+            Ok(c) => {
+                c.recv_cb = Some(Box::new(cb));
+                c.recv_id
+            }
+            Err(e) => return e,
+        };
+        // 补交订阅前已到达的滞留消息。
+        self.ctx.drain_recv(rid);
+        ErrorCode::Ok
+    }
+
+    /// 在连接上发送一条消息（inproc：写入**对端接收队列**，完成点 = 已写入，§5.1b）。
+    ///
+    /// # Errors
+    /// - `TooLarge`：`payload.len() > max_message_size`（同步，AC-82）；
+    /// - `WouldBlock`：对端接收队列已满（消息未写入、未丢，§5.1b；本增量不做发送队列暂存）；
+    /// - `Disconnected`：对端连接已消失；
+    /// - `StaleHandle`：非 conn 句柄/已失效。
+    pub fn conn_send(&mut self, conn: u64, payload: &[u8]) -> Result<(), ErrorCode> {
+        if payload.len() as u64 > self.tune.max_message_size as u64 {
+            return Err(ErrorCode::TooLarge);
+        }
+        self.ctx.conn(conn)?.send.try_send(payload.to_vec())
+    }
+
+    /// 从连接拉取一条消息（与 `conn_subscribe` 二选一，§6.4）。
+    ///
+    /// # Returns
+    /// `Ok(Some(bytes))` 取到；`Ok(None)` 暂无消息。
+    ///
+    /// # Errors
+    /// - `InvalidState`：该连接已 `conn_subscribe`；
+    /// - `Disconnected`：对端已消失且接收队列已排空；
+    /// - `StaleHandle`：非 conn 句柄/已失效。
+    pub fn conn_recv(&mut self, conn: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+        let c = self.ctx.conn(conn)?;
+        if c.recv_cb.is_some() {
+            return Err(ErrorCode::InvalidState);
+        }
+        match c.recv.try_recv() {
+            RecvOutcome::Item(m) => Ok(Some(m)),
+            RecvOutcome::Empty => Ok(None),
+            RecvOutcome::Disconnected => Err(ErrorCode::Disconnected),
+            // `#[non_exhaustive]`：未来变体按「暂无」处理（保守）。
+            _ => Ok(None),
+        }
+    }
+
+    /// 销毁连接（摘除对象与排空索引；drop 两端 → 对端经通道 `Disconnected` 自然感知）。
+    ///
+    /// # Errors
+    /// `StaleHandle`：非 conn 句柄/已失效。
+    pub fn conn_destroy(&mut self, conn: u64) -> ErrorCode {
+        match self.ctx.objects.remove(conn, Kind::Conn) {
+            Ok(Object::Conn(c)) => {
+                self.ctx.recv_index.remove(&c.recv_id);
+                ErrorCode::Ok
+            }
+            // `remove` 已按 Kind 守卫，此臂实际不可达。
+            _ => ErrorCode::StaleHandle,
+        }
     }
 
     /// 销毁端点（释放其句柄名额、代际 +1，旧句柄失效）。
     ///
+    /// inproc 监听端点的名字与路由随对象 `Drop` 释放（`InprocListener` + `RouteGuard`），**同名可随后重建**。
+    ///
     /// # Errors
     /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类非 endpoint。
     pub fn endpoint_destroy(&mut self, handle: u64) -> ErrorCode {
-        match self.objects.remove(handle, Kind::Endpoint) {
+        match self.ctx.objects.remove(handle, Kind::Endpoint) {
             Ok(_) => ErrorCode::Ok,
             Err(e) => e,
         }
     }
 
-    /// 当前存活端点数（无错误通道，对齐 c-abi `endpoint_count`）。
+    /// 当前存活端点数（按种计数，连接不计入；对齐 c-abi `endpoint_count`）。
     pub fn endpoint_count(&self) -> u32 {
-        self.objects.live()
+        self.ctx.objects.count(Kind::Endpoint)
     }
 
     /// 取端点名（按句柄与 `Kind::Endpoint` 校验）。
@@ -467,10 +889,11 @@ impl Runtime {
     /// # Errors
     /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类不符。
     pub fn endpoint_name(&self, handle: u64) -> Result<&str, ErrorCode> {
-        self.objects
-            .get(handle, Kind::Endpoint)
-            .map(Endpoint::name)
-            .map_err(ErrorCode::from)
+        match self.ctx.objects.get(handle, Kind::Endpoint) {
+            Ok(Object::Endpoint(ep)) => Ok(ep.name()),
+            Ok(Object::Conn(_)) => Err(ErrorCode::StaleHandle),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// 驱动一轮 loop（manual；首次调用记录 loop 线程）。语义对齐 C ABI `run_once`：
@@ -478,13 +901,13 @@ impl Runtime {
     /// 不限状态（`Created` / `Running` / `Stopped` 均可，N-110）。
     pub fn run_once(&mut self, timeout_ms: u64) -> ErrorCode {
         self.shared.record_loop_thread();
-        self.ev.run_once(&mut (), timeout_ms)
+        self.ev.run_once(&mut self.ctx, timeout_ms)
     }
 
     /// 循环 `run_once` 至累计时长达标（manual）。`duration_ms == 0` → `OK` 空操作；从不返回 `TIMEOUT`。
     pub fn run_for(&mut self, duration_ms: u64) -> ErrorCode {
         self.shared.record_loop_thread();
-        self.ev.run_for(&mut (), duration_ms)
+        self.ev.run_for(&mut self.ctx, duration_ms)
     }
 
     /// 热重配置（**骨架语义**：仅同步更新本对象持有的 [`TuneConfig`]，未投递 loop）。
@@ -666,7 +1089,7 @@ mod tests {
             "空循环非阻塞一轮 = 空闲"
         );
         // 同线程先投递任务，再驱动一轮：步骤 1 执行任务 → OK。
-        rt.control().spawn(|_: &mut ()| {}).unwrap();
+        rt.control().spawn(|_ctx: &mut RuntimeObjects| {}).unwrap();
         assert_eq!(rt.run_once(0), ErrorCode::Ok);
     }
 
@@ -860,5 +1283,345 @@ mod tests {
             Err(ErrorCode::Closed),
             "Stopped 下创建端点是写操作 → CLOSED"
         );
+    }
+
+    // ── inproc connect/accept 闭环（AC-80 / AC-81 / AC-82 / AC-129①）──
+    //
+    // 测试设计（test-author）：
+    // - CONTRACT（外部规格为期望来源，非实现自证）：
+    //   * AC-80：两 Runtime 双向收发字节一致；接收回调不在发送者栈——以「回调线程 id == 本端 loop 线程、
+    //     ≠ 对端线程」断言（规格 FR-3.7「回调只在接收方 loop 线程、绝不在 send 调用栈内」）。单 Runtime 自连
+    //     `self_loopback_bidirectional_bytes` 覆盖同一收发热路径（同线程，无需跨线程协调）。
+    //   * AC-81：同进程重名 inproc listen_addr → AlreadyExists；销毁后同名可重建（名字随 InprocEndpoint Drop 释放）。
+    //   * AC-82：conn_send 超 max_message_size → 同步 TooLarge（边界两侧：max+1 拒 / ==max 过）；publish_local+inproc
+    //     → InvalidArgument 且名字未占用（随后同名合法创建成功）。
+    //   * AC-129①（连接维度）：同 index/代际/种类的连接句柄在两 Runtime 间仅标签可区分 → 跨端一律 StaleHandle。
+    // - BVA：conn_send 背压（recv_queue_max=2：满→WouldBlock、已写两条不丢且保序）；§6.4 subscribe/recv 二选一。
+    // - 期望值来源：错误码可追溯 c-abi §5.1b / §5.2 / §6.4 与 AC-80/81/82/129 条目。
+    // - 未覆盖（推迟项，见模块文档）：发送队列/溢出策略、断开排空窗口与事件、端点级接收与扇出、分帧。
+    // - DIST/确定性：全局 name_table/route 为单例，用例一律用 `uniq()` 唯一名；跨线程 wait 用 mpsc / run_once+yield+截止
+    //   时刻（无固定 sleep）。
+
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    /// 进程内唯一名字（全局 name_table / route 为单例，并行测试需唯一）。
+    fn uniq(tag: &str) -> String {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        format!("{tag}-{pid}-{n}")
+    }
+
+    fn inproc_cfg(name: &str, addr: &str) -> EndpointConfig {
+        EndpointConfig {
+            name: name.to_string(),
+            listen_transport: Some("inproc".to_string()),
+            listen_addr: Some(addr.to_string()),
+            ..EndpointConfig::default()
+        }
+    }
+
+    /// 驱动 `rt` 的 loop 直到 `done()` 为真（yield + 截止时刻；无固定 sleep）。
+    fn drive_until(rt: &mut Runtime, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            let _ = rt.run_once(10);
+            assert!(Instant::now() < deadline, "驱动超时：条件未在 10s 内满足");
+        }
+    }
+
+    /// 单 Runtime 自连（FR-3.5）：建 inproc 端点 `addr` + accept 回调 + 纯出站宿主端点，`connect` 自己的端点，
+    /// 驱动直到 accept 回调交付入站连接。返回 `(outbound_conn, inbound_conn)`。
+    fn self_connected(rt: &mut Runtime, addr: &str) -> (u64, u64) {
+        let ep = rt.endpoint_create(&inproc_cfg("svc", addr)).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg("owner")).unwrap();
+        let inbound = Arc::new(Mutex::new(None::<u64>));
+        let inbound_cb = Arc::clone(&inbound);
+        assert_eq!(
+            rt.endpoint_accept(ep, move |_local, conn, _peer| {
+                *inbound_cb.lock().unwrap() = Some(conn);
+            }),
+            ErrorCode::Ok
+        );
+        // connect 必须先于首次 run_once（否则 WouldDeadlock）。
+        let out = rt.connect(owner, "inproc", addr, 0).unwrap();
+        drive_until(rt, || inbound.lock().unwrap().is_some());
+        let inp = inbound.lock().unwrap().unwrap();
+        (out, inp)
+    }
+
+    #[test]
+    fn ac81_duplicate_inproc_name_is_already_exists_then_reusable() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("dup");
+        let ep = rt.endpoint_create(&inproc_cfg("svc", &addr)).unwrap();
+        // 同名（不同端点名）→ AlreadyExists（AC-81）。
+        assert_eq!(
+            rt.endpoint_create(&inproc_cfg("other", &addr)),
+            Err(ErrorCode::AlreadyExists)
+        );
+        // 销毁首个 → 同名可重建（名字随 InprocEndpoint 的 Drop 释放）。
+        assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
+        assert!(rt.endpoint_create(&inproc_cfg("again", &addr)).is_ok());
+    }
+
+    #[test]
+    fn ac82_too_large_synchronous() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (out, _inp) = self_connected(&mut rt, &uniq("tl"));
+        let too_big = rt.tune().max_message_size as usize + 1;
+        assert_eq!(
+            rt.conn_send(out, &vec![0u8; too_big]),
+            Err(ErrorCode::TooLarge),
+            "超 max_message_size → 同步 TOO_LARGE"
+        );
+        // 恰好等于上限可通过（不强求对端消费）。
+        let at_limit = rt.tune().max_message_size as usize;
+        assert!(rt.conn_send(out, &vec![0u8; at_limit]).is_ok());
+    }
+
+    #[test]
+    fn ac82_publish_local_inproc_is_invalid_argument() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("pub");
+        let cfg = EndpointConfig {
+            name: "svc".to_string(),
+            listen_transport: Some("inproc".to_string()),
+            listen_addr: Some(addr.clone()),
+            publish_local: true,
+            ..EndpointConfig::default()
+        };
+        assert_eq!(rt.endpoint_create(&cfg), Err(ErrorCode::InvalidArgument));
+        // 名字未被占用：随后同名合法创建应成功（违 §5.1c「失败不留半登记」）。
+        assert!(rt.endpoint_create(&inproc_cfg("svc2", &addr)).is_ok());
+    }
+
+    #[test]
+    fn self_loopback_bidirectional_bytes() {
+        // 同一 Runtime 自连：出站半发 → 入站半收，入站半发 → 出站半收。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (out, inp) = self_connected(&mut rt, &uniq("loop"));
+        let got_in = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let got_in2 = Arc::clone(&got_in);
+        assert_eq!(
+            rt.conn_subscribe(inp, move |m| *got_in2.lock().unwrap() = Some(m)),
+            ErrorCode::Ok
+        );
+        let got_out = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let got_out2 = Arc::clone(&got_out);
+        assert_eq!(
+            rt.conn_subscribe(out, move |m| *got_out2.lock().unwrap() = Some(m)),
+            ErrorCode::Ok
+        );
+        rt.conn_send(out, b"hello").unwrap();
+        rt.conn_send(inp, b"world").unwrap();
+        drive_until(&mut rt, || {
+            got_in.lock().unwrap().is_some() && got_out.lock().unwrap().is_some()
+        });
+        assert_eq!(got_in.lock().unwrap().as_deref(), Some(&b"hello"[..]));
+        assert_eq!(got_out.lock().unwrap().as_deref(), Some(&b"world"[..]));
+    }
+
+    #[test]
+    fn conn_send_backpressure_wouldblock_no_loss() {
+        // 小容量：入站接收队列容量 = recv_queue_max(2)。不驱动时第 3 次发送 → WouldBlock；
+        // 此前成功写入的 2 条在驱动后原样收到（try_send 不写不丢）。
+        let mut c = valid();
+        c.tune.recv_queue_max = 2;
+        let mut rt = make(c, leak_alloc()).unwrap();
+        let (out, inp) = self_connected(&mut rt, &uniq("bp"));
+        let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let got2 = Arc::clone(&got);
+        assert_eq!(
+            rt.conn_subscribe(inp, move |m| got2.lock().unwrap().push(m)),
+            ErrorCode::Ok
+        );
+        assert!(rt.conn_send(out, b"a").is_ok());
+        assert!(rt.conn_send(out, b"b").is_ok());
+        assert_eq!(
+            rt.conn_send(out, b"c"),
+            Err(ErrorCode::WouldBlock),
+            "接收队列满 → WouldBlock"
+        );
+        drive_until(&mut rt, || got.lock().unwrap().len() == 2);
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![b"a".to_vec(), b"b".to_vec()],
+            "已写入的两条不丢且保序"
+        );
+    }
+
+    #[test]
+    fn conn_recv_vs_subscribe_exclusive() {
+        // §6.4：同一连接 subscribe 与 recv 二选一。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (out, inp) = self_connected(&mut rt, &uniq("excl"));
+        // 未订阅时可拉取（空 → None）。
+        assert_eq!(rt.conn_recv(inp), Ok(None));
+        // 订阅后拉取 → InvalidState。
+        assert_eq!(rt.conn_subscribe(inp, |_m| {}), ErrorCode::Ok);
+        assert_eq!(rt.conn_recv(inp), Err(ErrorCode::InvalidState));
+        let _ = out;
+    }
+
+    #[test]
+    fn endpoint_count_excludes_conns() {
+        // AC-84 口径：endpoint_count 只数端点；自连会同时产生端点 + 2 条连接。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (out, inp) = self_connected(&mut rt, &uniq("cnt"));
+        assert_eq!(rt.endpoint_count(), 2, "svc + owner 两个端点，不含连接");
+        assert_eq!(rt.conn_destroy(out), ErrorCode::Ok);
+        assert_eq!(rt.conn_destroy(inp), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_count(), 2, "销毁连接不改变端点计数");
+    }
+
+    #[test]
+    fn connect_errors() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg("owner")).unwrap();
+        // 非 inproc → NotSupported。
+        assert_eq!(
+            rt.connect(owner, "tcp", "0.0.0.0:0", 0),
+            Err(ErrorCode::NotSupported)
+        );
+        // 未知名字 → Disconnected。
+        assert_eq!(
+            rt.connect(owner, "inproc", &uniq("nope"), 0),
+            Err(ErrorCode::Disconnected)
+        );
+        // ep_owner 非本 Runtime 存活端点 → StaleHandle。
+        assert_eq!(
+            rt.connect(0xDEAD_BEEF, "inproc", "x", 0),
+            Err(ErrorCode::StaleHandle)
+        );
+        // loop 线程上 → WouldDeadlock（先 run_once(0) 记录 loop 线程）。
+        let _ = rt.run_once(0);
+        assert_eq!(
+            rt.connect(owner, "inproc", "x", 0),
+            Err(ErrorCode::WouldDeadlock)
+        );
+    }
+
+    #[test]
+    fn conn_recv_disconnected_after_peer_drop() {
+        // 对端先消失：先排空残留、再 Disconnected。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (out, inp) = self_connected(&mut rt, &uniq("dc"));
+        // 从 inp 发一条到 out 的接收队列（out 未订阅，拉取路径）。
+        rt.conn_send(inp, b"x").unwrap();
+        // 销毁 inp（该连接的 send 端）→ 对 out 而言其 sender 已全部消失。
+        assert_eq!(rt.conn_destroy(inp), ErrorCode::Ok);
+        // out 先排空残留，再 Disconnected。
+        assert_eq!(rt.conn_recv(out), Ok(Some(b"x".to_vec())));
+        assert_eq!(rt.conn_recv(out), Err(ErrorCode::Disconnected));
+    }
+
+    #[test]
+    fn ac80_two_runtimes_bidirectional_callbacks_off_sender_stack() {
+        // 两个 Runtime（各自 loop 线程）经 inproc 建连并双向收发：字节一致，且接收回调**不在发送者栈/线程**上。
+        let alloc = leak_alloc();
+        let mut a = make(valid(), alloc).unwrap();
+        let addr = uniq("ac80");
+        let main_id = thread::current().id();
+
+        // B（!Send）在子线程内创建并驱动：建监听端点 + accept，把入站连接订阅后回发 "world"。
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<(ThreadId, ThreadId, Option<Vec<u8>>)>();
+        let addr_b = addr.clone();
+        let b_thread = thread::spawn(move || {
+            let mut b = make(valid(), alloc).unwrap();
+            let child_id = thread::current().id();
+            let ep = b.endpoint_create(&inproc_cfg("svc", &addr_b)).unwrap();
+            let inbound = Arc::new(Mutex::new(None::<u64>));
+            b.endpoint_accept(ep, {
+                let s = Arc::clone(&inbound);
+                move |_local, conn, _peer| *s.lock().unwrap() = Some(conn)
+            });
+            ready_tx.send(()).unwrap();
+            // B 用 accept 交付的入站连接订阅 A 发来的消息；记录 (msg, 回调线程 id)。
+            let got = Arc::new(Mutex::new(None::<(Vec<u8>, ThreadId)>));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut inp = None;
+            loop {
+                let _ = b.run_once(20);
+                if inp.is_none() {
+                    if let Some(c) = *inbound.lock().unwrap() {
+                        inp = Some(c);
+                        let g = Arc::clone(&got);
+                        b.conn_subscribe(c, move |m| {
+                            *g.lock().unwrap() = Some((m, thread::current().id()))
+                        });
+                    }
+                }
+                if let Some(c) = inp {
+                    if got.lock().unwrap().is_some() {
+                        // 收到 A 的 hello → 回发 world，然后收尾。
+                        b.conn_send(c, b"world").unwrap();
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "B 驱动超时");
+            }
+            let (msg, cb_id) = got.lock().unwrap().clone().unwrap();
+            let _ = done_tx.send((child_id, cb_id, Some(msg)));
+        });
+
+        ready_rx.recv().unwrap(); // B 已注册 route
+
+        // A：connect 必须先于 A 首次 run_once（否则 WouldDeadlock）。
+        let owner_a = a.endpoint_create(&ep_cfg("owner-a")).unwrap();
+        let out = a.connect(owner_a, "inproc", &addr, 0).unwrap();
+        let a_got = Arc::new(Mutex::new(None::<(Vec<u8>, ThreadId)>));
+        {
+            let g = Arc::clone(&a_got);
+            a.conn_subscribe(out, move |m| {
+                *g.lock().unwrap() = Some((m, thread::current().id()))
+            });
+        }
+        a.conn_send(out, b"hello").unwrap();
+        // 驱动 A 直到收到 B 的 world。
+        drive_until(&mut a, || a_got.lock().unwrap().is_some());
+
+        let (child_id, b_cb_id, b_msg) = done_rx.recv().unwrap();
+        b_thread.join().unwrap();
+
+        // 双向字节一致。
+        assert_eq!(b_msg.as_deref(), Some(&b"hello"[..]), "B 应收到 hello");
+        let (a_msg, a_cb_id) = a_got.lock().unwrap().clone().unwrap();
+        assert_eq!(a_msg, b"world".to_vec(), "A 应收到 world");
+
+        // 回调线程判定（AC-80）：各回调在该 Runtime 的 loop 线程执行，绝不在发送者线程。
+        assert_eq!(a_cb_id, main_id, "A 回调应在 A 的 loop 线程（main）");
+        assert_ne!(a_cb_id, child_id, "A 回调不应在发送者 B 的线程");
+        assert_eq!(b_cb_id, child_id, "B 回调应在 B 的 loop 线程（子线程）");
+        assert_ne!(b_cb_id, main_id, "B 回调不应在发送者 A 的线程");
+    }
+
+    #[test]
+    fn ac129_conn_handle_cross_runtime_is_stale() {
+        // AC-129①（连接维度）：两个 Runtime 各自自连同构，产生**同 index/代际/种类**的连接句柄——
+        // 唯标签可区分。把 A 的连接句柄传给 B 的 conn_* → STALE_HANDLE，且 B 的状态不受影响。
+        let alloc = leak_alloc();
+        let mut a = make(valid(), alloc).unwrap();
+        let mut b = make(valid(), alloc).unwrap();
+        let (out_a, _in_a) = self_connected(&mut a, &uniq("a129"));
+        let (out_b, _in_b) = self_connected(&mut b, &uniq("b129"));
+
+        // 区分度：两个连接句柄的 index 相同（构造使之均在第 3 槽）、标签不同。
+        // 位布局取 handle.rs 模块文档的编码：低 24 位 index、中 8 位 Runtime 标签（高 32 位代际）。
+        // 这是解码「公开 u64 句柄格式」做区分度前置，非镜像被测逻辑。
+        let idx = |h: u64| h & 0xFF_FFFF; // 低 24 位 index
+        let lab = |h: u64| (h >> 24) & 0xFF; // 中 8 位 label
+        assert_eq!(idx(out_a), idx(out_b), "构造上二者应同 index 槽");
+        assert_ne!(lab(out_a), lab(out_b), "两 Runtime 标签应不同");
+
+        // 在 B 上：对 A 的连接句柄，各种 conn 操作一律 STALE_HANDLE。
+        assert_eq!(b.conn_send(out_a, b"x"), Err(ErrorCode::StaleHandle));
+        assert_eq!(b.conn_recv(out_a), Err(ErrorCode::StaleHandle));
+        assert_eq!(b.conn_subscribe(out_a, |_m| {}), ErrorCode::StaleHandle);
+        assert_eq!(b.conn_destroy(out_a), ErrorCode::StaleHandle);
+        // B 自己的连接正常工作（状态未被 A 的句柄改变）。
+        assert!(b.conn_send(out_b, b"y").is_ok());
     }
 }
