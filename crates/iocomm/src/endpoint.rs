@@ -16,6 +16,8 @@
 //!   本骨架：合法传输名即接受地址，非法传输名 → `NOT_SUPPORTED`（规则「未知传输优先于地址格式」仍成立）。
 //! - **同进程同名端点 `ALREADY_EXISTS` / 跨进程 `CONFLICT`**（AC-89）：需要名字索引与跨进程名字锁，推迟。
 //! - **`publish_local = 1`（inproc 上 → `INVALID_ARGUMENT`）**：发现子系统未落地，推迟。
+//! - **端点级队列参数接线**（`queue_limit` / `queue_budget_bytes`）：`queue_budget_bytes` 现仅做范围校验、
+//!   校验后丢弃；`queue_limit` 完全不使用。二者所需队列子系统未落地，暂为占位字段。
 
 use iocomm_core::error::ErrorCode;
 
@@ -63,9 +65,11 @@ pub struct EndpointConfig {
     pub listen_transport: Option<String>,
     /// 监听地址；`None` 或空串 = 未给。
     pub listen_addr: Option<String>,
-    /// 该端点发送/接收队列条数上限；`0` = 用 Runtime 默认（本骨架仅保存，未生效）。
+    /// 该端点发送/接收队列条数上限；`0` = 用 Runtime 默认。**本骨架不校验、不保存此值**——
+    /// 队列子系统落地后再接线（见模块级「未覆盖」）。
     pub queue_limit: u32,
-    /// 端点队列字节预算；`0` = 用 Runtime 值，非 `0` 须 ≥ 1 KiB（与 `queue_budget_bytes` 端点级覆盖同口径）。
+    /// 端点队列字节预算；`0` = 用 Runtime 值。**本骨架仅做范围校验（非 0 须 ≥ 1 KiB），校验后丢弃、不落入
+    /// [`Endpoint`]**——队列子系统落地后再接线。
     pub queue_budget_bytes: u64,
 }
 
