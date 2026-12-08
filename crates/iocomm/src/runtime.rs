@@ -1684,6 +1684,19 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_accept_outbound_only_is_invalid_argument() {
+        // 纯出站端点（无监听地址）没有可交付的入站连接 → endpoint_accept 返 InvalidArgument
+        // （c-abi §3.2.1:224，明写「无 INVALID_STATE」）。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let out_only = rt.endpoint_create(&ep_cfg("accept-o-only")).unwrap();
+        assert_eq!(
+            rt.endpoint_accept(out_only, |_l, _c, _p| {}),
+            ErrorCode::InvalidArgument,
+            "纯出站端点 → InvalidArgument（c-abi :224）"
+        );
+    }
+
+    #[test]
     fn ac81_duplicate_inproc_name_is_already_exists_then_reusable() {
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("dup");
