@@ -45,9 +45,6 @@
 //! - **完整 AC-104（C 级）= PARTIAL**：本骨架交付的是**投递语义**（Rust `endpoint_subscribe` 回调收到 N 条 +
 //!   `conn_count`），可判 PASS；但 C 级「`iocomm_subscribe(ep)` 返回订阅句柄 + `iocomm_unsubscribe` 释放」随订阅句柄
 //!   体系推迟而**未交付**——故相对完整 AC-104 记 PARTIAL（与 AC-114 的 log_fn WARN 同口径，不把 PARTIAL 当 PASS）。
-//! - **`endpoint_accept` 纯出站端点返回码偏差（既有，非本增量引入）**：现 `endpoint_accept` 对纯出站端点返
-//!   `InvalidState`（见本文件 `endpoint_accept`），而 c-abi §3.2.1:224 要求 `INVALID_ARGUMENT`；`endpoint_subscribe`
-//!   已按契约对纯出站端点返 `InvalidArgument`，`endpoint_accept` 的修复留待 accept/错误码专项。
 //! - **端点级接收的全局到达序**：`endpoint_recv` / 推送均从各成员连接通道**逐成员**拉取/排空（per-member FIFO 保序），
 //!   非 §6.1「单一共享端点接收队列」的跨成员全局到达序；M1 单客户端 AC 不涉及跨成员序，跨成员序随队列子系统落地。
 //! - **成员资格 / 级联销毁语义**（§6.1 / §5.2 / FR-8.10）：连接成员按「交付即成员」近似（无持有可能）；
@@ -835,7 +832,9 @@ impl Runtime {
     /// 回调参数：`(local_ep 句柄, inbound conn 句柄, peer_node_id)`。
     ///
     /// # Errors
-    /// `StaleHandle`：端点句柄无效；`InvalidState`：端点不是 inproc 监听端点。
+    /// `StaleHandle`：端点句柄无效；`InvalidArgument`：非 inproc 监听端点——纯出站端点（无监听地址，`listen()`
+    /// 返回 `None`，c-abi :224，**无 `INVALID_STATE`**：accept 与端点级收消息是正交的两条轴），或 tcp/unix/pipe
+    /// 监听端点（accept 随各自传输落地）。
     pub fn endpoint_accept(
         &mut self,
         ep: u64,
@@ -847,7 +846,7 @@ impl Runtime {
                     ip.accept_cb = Some(Box::new(cb));
                     ErrorCode::Ok
                 }
-                None => ErrorCode::InvalidState,
+                None => ErrorCode::InvalidArgument,
             },
             // `locate` 已按 Kind 守卫（槽 kind 非 Endpoint → WrongKind），此臂实际不可达。
             _ => ErrorCode::StaleHandle,
@@ -2572,8 +2571,8 @@ mod tests {
             ErrorCode::InvalidArgument,
             "纯出站端点 → InvalidArgument"
         );
-        // 失败不留半登记（实现：`InvalidArgument` 在 ep_recv_mode/ep_on_msg 插入之前返回）——
-        // 以「再次 subscribe 仍 InvalidArgument」为可观测代理；并验证正常监听端点不受影响。
+        // 无半登记：`InvalidArgument` 在 ep_recv_mode/ep_on_msg 插入之前返回，故端点未被登记。
+        // 可观测代理 = 再次 subscribe 仍 InvalidArgument；并验证正常监听端点不受影响。
         assert_eq!(
             rt.endpoint_subscribe(out_only, |_m| {}),
             ErrorCode::InvalidArgument,
