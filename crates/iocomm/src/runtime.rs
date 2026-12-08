@@ -26,16 +26,20 @@
 //! **已实现**：配置校验 / 默认值、三态状态机、manual 下 loop 线程记录与 `WOULD_DEADLOCK`、集成 `EventLoop` 的
 //! `run_once` / `run_for` / `wakeup`、label 申请/释放、显式 `node_id`/`node_name`、`reconfigure`（骨架语义）、`destroy`、
 //! **端点对象句柄表**（`endpoint_create` / `endpoint_destroy` / `endpoint_count` / `endpoint_name`；
-//! `max_handles` 准入 AC-84、跨 Runtime 标签隔离 AC-129① —— Runtime 本身不占名额）。
+//! `max_handles` 准入 AC-84、跨 Runtime 标签隔离 AC-129① —— Runtime 本身不占名额）、
+//! **inproc 建连 / 连接收发**（`connect` / `endpoint_accept` / `conn_subscribe` / `conn_send` / `conn_recv` /
+//! `conn_destroy`；AC-80/81/82/129①）、**端点发送扇出**（`endpoint_send` + 连接成员归属；AC-30）。
 //!
 //! **未覆盖（推迟到后续增量，调用方勿据本条认为已实现）**：
 //! - **owned 模式 IO 线程**（AC-83）：`driver_mode == Owned` 在本骨架返回 [`ErrorCode::NotSupported`]。
 //! - **自动 `node_id` 文件派生**（AC-115）：`node_id == 0` 返回 `INVALID_ARGUMENT`（显式配置是唯一入口）。
 //! - **端点与连接的其余对象**：tcp/unix/pipe 传输（`connect` → `NOT_SUPPORTED`）、`endpoint_local_addr`、
-//!   `endpoint_lookup`/`get`/`name_state`（AC-89）、`endpoint_subscribe`/`endpoint_recv`/扇出 `endpoint_send`、
+//!   `endpoint_lookup`/`get`/`name_state`（AC-89）、**端点级接收**（`endpoint_subscribe`/`endpoint_recv`，§6.4 路由）、
 //!   `conn_retain`/inbound 借用句柄/自动回收（§5.2）、`connect_async`、以及 conn/subscription/snapshot/monitor
 //!   其余对象——随各自子系统落地。
-//! - **发送队列 / 溢出策略**（§6.1）：`conn_send` 直接写对端接收队列（完成点 = 写入接收队列，§5.1b）；
+//! - **成员资格 / 级联销毁语义**（§6.1 / §5.2 / FR-8.10）：连接成员按「交付即成员」近似（无持有可能）；
+//!   端点销毁**不**级联关闭其入站成员、**不**把 `ep_owner == ep` 出站连接转独立队列——随 `conn_retain` 与销毁语义增量。
+//! - **发送队列 / 溢出策略**（§6.1）：`conn_send` / `endpoint_send` 直接写对端接收队列（完成点 = 写入接收队列，§5.1b）；
 //!   接收队列满时 `WouldBlock` 直接上抛调用方，**无发送方发送队列暂存**。端点共享发送队列、四种溢出策略、
 //!   `queue_dropped` 打点随「队列子系统」增量落地。
 //! - **断开排空窗口 / 事件 / 重连**（FR-3.12 / §5.1b）：仅由通道 `Disconnected` 自然传播（一侧 drop → 另一侧
@@ -81,6 +85,8 @@ struct Conn {
     /// 对端 Runtime 的 node_id（inproc 同地址空间直接读取；供将来 `conn_peer`/诊断读取）。
     #[allow(dead_code)]
     peer_node_id: u64,
+    /// 本连接所属端点（出站=`ep_owner`；入站=被连的监听端点）。`endpoint_send` 据此扇出。
+    owner_ep: Option<u64>,
 }
 
 /// 句柄表元素：端点 + 连接（五类对象合计准入，AC-84）。
@@ -96,6 +102,8 @@ pub(crate) struct RuntimeObjects {
     recv_index: HashMap<u64, u64>,
     /// `recv_id` 自增分配器（仅本 Runtime 内定位，跨 Runtime 不混用编号）。
     next_recv_id: u64,
+    /// `ep 句柄 → 该端点扇出集合中的 conn 句柄`（`endpoint_send` 扇出用；已断开成员在扇出时即时剪枝）。
+    members: HashMap<u64, Vec<u64>>,
 }
 
 impl RuntimeObjects {
@@ -104,6 +112,7 @@ impl RuntimeObjects {
             objects: HandleTable::new(label, max_handles)?,
             recv_index: HashMap::new(),
             next_recv_id: 1,
+            members: HashMap::new(),
         })
     }
 
@@ -184,6 +193,11 @@ impl RuntimeObjects {
         peer_node_id: u64,
         cell: Arc<AtomicU64>,
     ) {
+        // 端点已销毁（install 任务到达时其 owner 端点已不在）：拒绝——丢弃入站半（对端经 Disconnected 感知），
+        // 不插入句柄表（否则生成不入 members、无 accept、永不释放的孤儿 Conn）。
+        if self.objects.get(ep_handle, Kind::Endpoint).is_err() {
+            return;
+        }
         let recv_id = self.alloc_recv_id();
         let conn = Conn {
             send: half.send,
@@ -191,6 +205,7 @@ impl RuntimeObjects {
             recv_id,
             recv_cb: None,
             peer_node_id,
+            owner_ep: Some(ep_handle),
         };
         let conn_h = match self.objects.insert(Kind::Conn, Object::Conn(conn)) {
             Ok(h) => h,
@@ -198,6 +213,7 @@ impl RuntimeObjects {
             Err(_) => return,
         };
         self.recv_index.insert(recv_id, conn_h);
+        self.members.entry(ep_handle).or_default().push(conn_h);
         cell.store(recv_id, Ordering::SeqCst);
         // 接住「安装前已到达」的数据（若已订阅则回调，否则留存）。
         self.drain_recv(recv_id);
@@ -206,6 +222,56 @@ impl RuntimeObjects {
             if let Some(cb) = ep.inproc().and_then(|ip| ip.accept_cb.as_ref()) {
                 cb(ep_handle, conn_h, peer_node_id);
             }
+        }
+    }
+
+    /// 端点发送（扇出）。三态逐成员计数：`Ok`→交付+有效；`WouldBlock`→有效不交付；`Disconnected`/已销毁→
+    /// 视作不存在并即时剪枝、不计入有效成员（FR-5.2 carve-out）。**`&mut self`**：需摘除已断开成员。
+    ///
+    /// 返回已写入成员接收队列的连接数；无有效成员 → `NoReceiver`（含全员断开）；有成员但全满 → `WouldBlock`。
+    pub(crate) fn fan_out(&mut self, ep: u64, payload: &[u8]) -> Result<u32, ErrorCode> {
+        self.objects
+            .get(ep, Kind::Endpoint)
+            .map_err(ErrorCode::from)?;
+        let Some(handles) = self.members.get(&ep).cloned() else {
+            return Err(ErrorCode::NoReceiver);
+        };
+        if handles.is_empty() {
+            return Err(ErrorCode::NoReceiver);
+        }
+        let mut delivered = 0u32;
+        let mut alive = 0u32;
+        let mut dead: Vec<u64> = Vec::new();
+        for h in handles {
+            match self.objects.get(h, Kind::Conn) {
+                Ok(Object::Conn(c)) => match c.send.try_send(payload.to_vec()) {
+                    Ok(()) => {
+                        delivered += 1;
+                        alive += 1;
+                    }
+                    Err(ErrorCode::WouldBlock) => alive += 1, // 计入 N 但不交付
+                    // `Disconnected`（及未来变体）：对端已失效，视作不存在。
+                    Err(_) => dead.push(h),
+                },
+                // 句柄已失效（不应发生——conn_destroy 会摘除；防御性剪枝）。
+                _ => dead.push(h),
+            }
+        }
+        if !dead.is_empty() {
+            if let Some(v) = self.members.get_mut(&ep) {
+                v.retain(|h| !dead.contains(h));
+            }
+            // 与 `conn_destroy` 口径一致：剪枝后为空则移除该 entry。
+            if self.members.get(&ep).is_some_and(Vec::is_empty) {
+                self.members.remove(&ep);
+            }
+        }
+        if alive == 0 {
+            Err(ErrorCode::NoReceiver)
+        } else if delivered == 0 {
+            Err(ErrorCode::WouldBlock)
+        } else {
+            Ok(delivered)
         }
     }
 }
@@ -772,6 +838,7 @@ impl Runtime {
             recv_cb: None,
             peer_node_id: route.peer_node_id,
             recv_id: out_recv_id,
+            owner_ep: Some(ep_owner),
         };
         let conn_h = self.ctx.objects.insert(Kind::Conn, Object::Conn(conn))?;
         self.ctx.recv_index.insert(out_recv_id, conn_h);
@@ -788,6 +855,8 @@ impl Runtime {
             let _ = self.ctx.objects.remove(conn_h, Kind::Conn);
             return Err(ErrorCode::Internal);
         }
+        // spawn 成功后登记为本端点（ep_owner）的成员（扇出集合）。失败回滚时尚未登记，无需回滚 members。
+        self.ctx.members.entry(ep_owner).or_default().push(conn_h);
         Ok(conn_h)
     }
 
@@ -796,12 +865,16 @@ impl Runtime {
     /// 设置后**立即同步排空一次**，补交订阅前已到达的消息。
     ///
     /// # Errors
-    /// `StaleHandle`：非 conn 句柄/已失效。
+    /// - `Closed`：Runtime 已 `Stopped`（§3.2.1 写操作封闭列举含 `conn_subscribe`）；
+    /// - `StaleHandle`：非 conn 句柄/已失效。
     pub fn conn_subscribe(
         &mut self,
         conn: u64,
         cb: impl Fn(Vec<u8>) + Send + 'static,
     ) -> ErrorCode {
+        if self.shared.state() == RuntimeState::Stopped {
+            return ErrorCode::Closed;
+        }
         let rid = match self.ctx.conn_mut(conn) {
             Ok(c) => {
                 c.recv_cb = Some(Box::new(cb));
@@ -817,15 +890,21 @@ impl Runtime {
     /// 在连接上发送一条消息（inproc：写入**对端接收队列**，完成点 = 已写入，§5.1b）。
     ///
     /// # Errors
+    /// - `Closed`：Runtime 已 `Stopped`（§3.2.1 写操作封闭列举含 `conn_send`）；
+    /// - `StaleHandle`：非 conn 句柄/已失效（**优先于** `TooLarge`）；
     /// - `TooLarge`：`payload.len() > max_message_size`（同步，AC-82）；
     /// - `WouldBlock`：对端接收队列已满（消息未写入、未丢，§5.1b；本增量不做发送队列暂存）；
-    /// - `Disconnected`：对端连接已消失；
-    /// - `StaleHandle`：非 conn 句柄/已失效。
+    /// - `Disconnected`：对端连接已消失。
     pub fn conn_send(&mut self, conn: u64, payload: &[u8]) -> Result<(), ErrorCode> {
+        if self.shared.state() == RuntimeState::Stopped {
+            return Err(ErrorCode::Closed);
+        }
+        // 句柄校验先于长度校验（§3.2.1 / §9.3：句柄参数 → TOO_LARGE）。
+        let c = self.ctx.conn(conn)?;
         if payload.len() as u64 > self.tune.max_message_size as u64 {
             return Err(ErrorCode::TooLarge);
         }
-        self.ctx.conn(conn)?.send.try_send(payload.to_vec())
+        c.send.try_send(payload.to_vec())
     }
 
     /// 从连接拉取一条消息（与 `conn_subscribe` 二选一，§6.4）。
@@ -851,7 +930,38 @@ impl Runtime {
         }
     }
 
-    /// 销毁连接（摘除对象与排空索引；drop 两端 → 对端经通道 `Disconnected` 自然感知）。
+    /// 端点发送（扇出到该端点全部**参与扇出的**成员连接：入站成员 + `ep_owner == ep` 的出站成员）。
+    ///
+    /// # Errors
+    /// - `Closed`：Runtime 已 `Stopped`（§3.2.1 写操作封闭列举含 `endpoint_send`）；
+    /// - `StaleHandle`：`ep` 非本 Runtime 存活端点（**优先于** `TooLarge`，错误优先级见 §9.3「句柄/参数 → TOO_LARGE」）；
+    /// - `TooLarge`：payload 超 `max_message_size`（同步，未写入任何成员）；
+    /// - `NoReceiver`：该端点当前无有效成员连接（N=0，含全员已断开）；
+    /// - `WouldBlock`：有成员但全部入队失败（对端接收队列满）。
+    ///
+    /// 返回 `Ok(out_delivered)`：成功写入成员接收队列的连接数（`0 < delivered ≤ N`；`delivered < N` 表部分成功仍 `Ok`）。
+    /// `timeout_ms` 与 `conn_send` 同口径**忽略**（无发送队列可等待；保留以对齐 c-abi）。
+    pub fn endpoint_send(
+        &mut self,
+        ep: u64,
+        payload: &[u8],
+        _timeout_ms: u64,
+    ) -> Result<u32, ErrorCode> {
+        if self.shared.state() == RuntimeState::Stopped {
+            return Err(ErrorCode::Closed);
+        }
+        // 错误优先级（§9.3）：句柄/参数先于 TOO_LARGE。
+        self.ctx
+            .objects
+            .get(ep, Kind::Endpoint)
+            .map_err(ErrorCode::from)?;
+        if payload.len() as u64 > self.tune.max_message_size as u64 {
+            return Err(ErrorCode::TooLarge);
+        }
+        self.ctx.fan_out(ep, payload)
+    }
+
+    /// 销毁连接（摘除对象、排空索引与成员成员资格；drop 两端 → 对端经通道 `Disconnected` 自然感知）。
     ///
     /// # Errors
     /// `StaleHandle`：非 conn 句柄/已失效。
@@ -859,6 +969,15 @@ impl Runtime {
         match self.ctx.objects.remove(conn, Kind::Conn) {
             Ok(Object::Conn(c)) => {
                 self.ctx.recv_index.remove(&c.recv_id);
+                // 从所属端点的扇出集合摘除；端点可能已先销毁（`members` 无该项）——安全 no-op。
+                if let Some(ep) = c.owner_ep {
+                    if let Some(v) = self.ctx.members.get_mut(&ep) {
+                        v.retain(|&h| h != conn);
+                        if v.is_empty() {
+                            self.ctx.members.remove(&ep);
+                        }
+                    }
+                }
                 ErrorCode::Ok
             }
             // `remove` 已按 Kind 守卫，此臂实际不可达。
@@ -869,12 +988,16 @@ impl Runtime {
     /// 销毁端点（释放其句柄名额、代际 +1，旧句柄失效）。
     ///
     /// inproc 监听端点的名字与路由随对象 `Drop` 释放（`InprocListener` + `RouteGuard`），**同名可随后重建**。
+    /// 移除其成员索引项（**不**级联关闭其上连接——级联语义见模块文档「未覆盖」）。
     ///
     /// # Errors
     /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类非 endpoint。
     pub fn endpoint_destroy(&mut self, handle: u64) -> ErrorCode {
         match self.ctx.objects.remove(handle, Kind::Endpoint) {
-            Ok(_) => ErrorCode::Ok,
+            Ok(_) => {
+                self.ctx.members.remove(&handle);
+                ErrorCode::Ok
+            }
             Err(e) => e,
         }
     }
@@ -1623,5 +1746,146 @@ mod tests {
         assert_eq!(b.conn_destroy(out_a), ErrorCode::StaleHandle);
         // B 自己的连接正常工作（状态未被 A 的句柄改变）。
         assert!(b.conn_send(out_b, b"y").is_ok());
+    }
+
+    // ── 端点发送扇出（AC-30）──
+    // 测试设计（test-author）：
+    // - CONTRACT（外部规格为来源）：`endpoint_send` 扇出到该端点全部参与扇出的成员（入站成员 + ep_owner==ep 出站成员），
+    //   返回 out_delivered == N；无有效成员（N=0，含全员断开）→ NO_RECEIVER；部分满 → OK（delivered<N）；
+    //   全满 → WOULD_BLOCK；超 max_message_size → TOO_LARGE（句柄优先，§9.3）。carve-out：已断开成员不计入 N（FR-5.2）。
+    // - 未覆盖项（记账）：同端点混合入站+出站成员的合并 N；端点先毁后 install 任务的 early-return 守护路径（防御分支，
+    //   单线程难以确定性触发）。
+    // - BVA：无成员 / 一个成员 / 两成员；队列满(cap=1) 的全满与部分；断开一个、全断开。
+    // - 未覆盖（推迟项）：端点级接收、发送队列/溢出、持有语义、级联销毁。
+
+    /// 造「一个监听端点 B + 两个 `ep_owner` 各连一次」→ B 的业务端有 2 条入站成员连接。
+    /// 返回 `(B, owner1, owner2, out1, out2, in1, in2)`（out=出站连接，in=accept 交付的入站连接）。
+    fn two_member_setup(rt: &mut Runtime) -> (u64, u64, u64, u64, u64, u64, u64) {
+        let addr = uniq("fan");
+        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let owner1 = rt.endpoint_create(&ep_cfg("o1")).unwrap();
+        let owner2 = rt.endpoint_create(&ep_cfg("o2")).unwrap();
+        let inbound = Arc::new(Mutex::new(Vec::<u64>::new()));
+        {
+            let s = Arc::clone(&inbound);
+            rt.endpoint_accept(b, move |_l, conn, _p| s.lock().unwrap().push(conn));
+        }
+        // connect 必须先于首次 run_once（否则 WouldDeadlock）。
+        let out1 = rt.connect(owner1, "inproc", &addr, 0).unwrap();
+        let out2 = rt.connect(owner2, "inproc", &addr, 0).unwrap();
+        drive_until(rt, || inbound.lock().unwrap().len() == 2);
+        let v = inbound.lock().unwrap().clone();
+        (b, owner1, owner2, out1, out2, v[0], v[1])
+    }
+
+    #[test]
+    fn ac30_multi_member_fanout_bytes() {
+        // endpoint_send(B) 扇给 B 的 2 条入站成员 → 各自对端（A 侧出站连接）收到同一字节，out_delivered == N。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (b, _o1, _o2, out1, out2, _in1, _in2) = two_member_setup(&mut rt);
+        let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        {
+            let g = Arc::clone(&got);
+            rt.conn_subscribe(out1, move |m| g.lock().unwrap().push(m));
+        }
+        {
+            let g = Arc::clone(&got);
+            rt.conn_subscribe(out2, move |m| g.lock().unwrap().push(m));
+        }
+        assert_eq!(rt.endpoint_send(b, b"x", 0), Ok(2), "两成员全交付");
+        drive_until(&mut rt, || got.lock().unwrap().len() == 2);
+        assert_eq!(*got.lock().unwrap(), vec![b"x".to_vec(), b"x".to_vec()]);
+    }
+
+    #[test]
+    fn ac30_outbound_host_fanout() {
+        // endpoint_send(owner1) 扇给 owner1 名下唯一出站连接 → 其配对的 B 侧入站收到，out_delivered == 1。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (_b, owner1, _o2, _out1, _out2, in1, in2) = two_member_setup(&mut rt);
+        let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        {
+            let g = Arc::clone(&got);
+            rt.conn_subscribe(in1, move |m| g.lock().unwrap().push(m));
+        }
+        {
+            let g = Arc::clone(&got);
+            rt.conn_subscribe(in2, move |m| g.lock().unwrap().push(m));
+        }
+        assert_eq!(rt.endpoint_send(owner1, b"z", 0), Ok(1));
+        drive_until(&mut rt, || got.lock().unwrap().len() == 1);
+        assert_eq!(*got.lock().unwrap(), vec![b"z".to_vec()], "恰一条入站收到");
+    }
+
+    #[test]
+    fn ac30_no_receiver() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let empty_listen = rt.endpoint_create(&inproc_cfg("B", &uniq("nr"))).unwrap();
+        let empty_out = rt.endpoint_create(&ep_cfg("o")).unwrap();
+        assert_eq!(
+            rt.endpoint_send(empty_listen, b"x", 0),
+            Err(ErrorCode::NoReceiver)
+        );
+        assert_eq!(
+            rt.endpoint_send(empty_out, b"x", 0),
+            Err(ErrorCode::NoReceiver)
+        );
+    }
+
+    #[test]
+    fn ac30_partial_and_full() {
+        // cap=1：首轮填满两对端队（Ok(2)）；再发全满（WouldBlock）；取空其一后部分成功（Ok(1)）。
+        let mut c = valid();
+        c.tune.recv_queue_max = 1;
+        let mut rt = make(c, leak_alloc()).unwrap();
+        let (b, _o1, _o2, out1, _out2, _in1, _in2) = two_member_setup(&mut rt);
+        assert_eq!(rt.endpoint_send(b, b"a", 0), Ok(2));
+        assert_eq!(
+            rt.endpoint_send(b, b"b", 0),
+            Err(ErrorCode::WouldBlock),
+            "两成员全满"
+        );
+        assert_eq!(rt.conn_recv(out1), Ok(Some(b"a".to_vec())), "取空其一");
+        assert_eq!(rt.endpoint_send(b, b"c", 0), Ok(1), "部分成功");
+    }
+
+    #[test]
+    fn ac30_carveout_disconnected_members() {
+        // carve-out：对端（owner 出站连接）销毁 → B 侧对应入站成员的 try_send 得 Disconnected → 即时剪枝、不计 N。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (b, _o1, _o2, out1, out2, _in1, _in2) = two_member_setup(&mut rt);
+        assert_eq!(rt.conn_destroy(out1), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_send(b, b"x", 0), Ok(1), "断开者不计入 N");
+        assert_eq!(rt.conn_destroy(out2), ErrorCode::Ok);
+        assert_eq!(
+            rt.endpoint_send(b, b"y", 0),
+            Err(ErrorCode::NoReceiver),
+            "全员断开 ≡ N=0 → NoReceiver（非 WouldBlock）"
+        );
+    }
+
+    #[test]
+    fn ac30_member_prune_on_conn_destroy() {
+        // 成员索引在 conn_destroy 时摘除：销毁一个入站成员 → members[B] 缩为 1 → 仍可扇给余下者；
+        // 端点销毁后对同句柄 endpoint_send → StaleHandle。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (b, _o1, _o2, _out1, _out2, in1, _in2) = two_member_setup(&mut rt);
+        assert_eq!(rt.conn_destroy(in1), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_send(b, b"x", 0), Ok(1), "余下一名成员仍收");
+        assert_eq!(rt.endpoint_destroy(b), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_send(b, b"x", 0), Err(ErrorCode::StaleHandle));
+    }
+
+    #[test]
+    fn ac30_too_large_and_handle_priority() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg("B", &uniq("tl2"))).unwrap();
+        let big = vec![0u8; rt.tune().max_message_size as usize + 1];
+        // 合法句柄 + 超长（空端点）→ TooLarge 先于 NoReceiver。
+        assert_eq!(rt.endpoint_send(b, &big, 0), Err(ErrorCode::TooLarge));
+        // 失效句柄 + 超长 → StaleHandle 优先（§9.3：句柄/参数先于 TOO_LARGE）。
+        assert_eq!(
+            rt.endpoint_send(0xDEAD_BEEF, &big, 0),
+            Err(ErrorCode::StaleHandle)
+        );
     }
 }
