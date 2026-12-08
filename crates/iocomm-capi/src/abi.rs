@@ -1,0 +1,177 @@
+//! C ABI 公开类型（`#[repr(C)]`），与 `include/iocomm/iocomm.h` 逐字段对齐。
+//!
+//! 本模块只有**类型定义**，不含逻辑。每个结构与头文件的字段顺序 / 类型 / 尺寸必须一致——
+//! [`tests`] 下的 `size_of` / `offset_of` 断言是防止静默布局漂移的机器护栏（c-abi.md §3.4
+//! 「生产者看到的 sizeof」是版本协商的基准）。
+//!
+//! 不含泛型、无 trait 实现；`unsafe` 不在此处（类型本身无需 unsafe）。
+
+use std::ffi::{c_char, c_void};
+
+/// 版本 + 尺寸协商头（`iocomm.h:67-74`）。所有调用方→库的公开结构体首字段。
+///
+/// 32 字节：`size`(4)+`abi_major`(4)+`abi_minor`(4)+`reserved0`(4)+`features`(8)+`features_required`(8)。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AbiHeader {
+    /// 生产者看到的 `sizeof(该结构体)`。
+    pub size: u32,
+    pub abi_major: u32,
+    pub abi_minor: u32,
+    pub reserved0: u32,
+    /// 我支持的能力位。
+    pub features: u64,
+    /// 我要求对端必须懂的位（不满足则拒绝）。
+    pub features_required: u64,
+}
+
+impl AbiHeader {
+    /// 库侧 v1 ABI 头（`iocomm_abi_version` 返回）：`size` = 本结构尺寸，版本取 crate 常量。
+    pub const fn v1() -> Self {
+        Self {
+            size: std::mem::size_of::<AbiHeader>() as u32,
+            abi_major: crate::ABI_MAJOR,
+            abi_minor: crate::ABI_MINOR,
+            reserved0: 0,
+            features: 0,
+            features_required: 0,
+        }
+    }
+}
+
+/// 错误详情（`iocomm.h:114-118`）。固定缓冲，库写、调用方读，调用方无需释放。
+///
+/// 264 字节：`size`(4)+`code`(4)+`message[256]`。§3.1：仅非 OK 时库完整填充；`err==NULL` 允许（不写）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AbiError {
+    /// 库写入 `sizeof(AbiError)`；调用方无需预置，库不读取此字段。
+    pub size: u32,
+    /// `ICOMM_ERR_*`（= [`iocomm_core::error::ErrorCode`] 的 i32 值）。
+    pub code: i32,
+    /// UTF-8、NUL 结尾（截断到 255 B + NUL）。
+    pub message: [c_char; 256],
+}
+
+/// 日志回调（`iocomm.h:201`）：`void fn(void* user, int32_t level, const char* msg, uint64_t len)`。
+pub type LogFn = unsafe extern "C" fn(user: *mut c_void, level: i32, msg: *const c_char, len: u64);
+
+/// 审计回调（`iocomm.h:156`）。参数 `iocomm_audit_record*` 本批不解引用，用 `*const c_void` 占位同宽。
+/// （v1.1 才用；本批仅接受并忽略。）
+pub type AuditFn = unsafe extern "C" fn(user: *mut c_void, rec: *const c_void);
+
+/// 创建期 Runtime 配置（`iocomm.h:165-214`）。首字段 `hdr`。
+///
+/// 本批解码子集：`hdr` / `driver_mode` / `node_id` / `node_name`(+len) / 四个队列 + max_message_size /
+/// `default_overflow_policy` / `queue_budget_bytes` / `queue_total_bytes`。
+/// `state_dir` / `monitor_budget_bytes` / `log_fn` / `log_user` / `audit_fn` / `audit_user` **只读取、不解引用**（PARTIAL）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeConfigC {
+    pub hdr: AbiHeader,
+    pub driver_mode: u8,
+    pub reserved8: [u8; 7],
+    pub node_id: u64,
+    /// 自动 node_id 的落盘目录（本批不解引用；`node_id != 0` 时忽略）。
+    pub state_dir: *const c_char,
+    pub state_dir_len: u64,
+    pub node_name: *const c_char,
+    pub node_name_len: u64,
+    pub send_queue_max: u32,
+    pub recv_queue_max: u32,
+    pub max_message_size: u32,
+    pub max_handles: u32,
+    pub default_overflow_policy: u8,
+    pub reserved1: [u8; 7],
+    pub monitor_budget_bytes: u64,
+    pub log_fn: Option<LogFn>,
+    pub log_user: *mut c_void,
+    pub audit_fn: Option<AuditFn>,
+    pub audit_user: *mut c_void,
+    pub queue_budget_bytes: u64,
+    pub queue_total_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{size_of, MaybeUninit};
+
+    /// 全零是 POD 结构的合法值（整数 0 / 空指针 / `Option<fn>` 的 None = 空指针）。
+    fn zeroed<T>() -> T {
+        // SAFETY: 这些类型的所有位模式都合法。
+        unsafe { MaybeUninit::<T>::zeroed().assume_init() }
+    }
+
+    /// 字段相对结构体基址的字节偏移（用 `addr_of!`，避免依赖 1.77 才有的 `offset_of!`，尊重 MSRV 1.70）。
+    fn offset<T>(base: &T, field: *const ()) -> usize {
+        field as usize - (base as *const T as usize)
+    }
+
+    #[test]
+    fn abi_header_layout() {
+        assert_eq!(size_of::<AbiHeader>(), 32);
+        let h = zeroed::<AbiHeader>();
+        let b = &h as *const _;
+        assert_eq!(offset(&h, std::ptr::addr_of!(h.size).cast()), 0);
+        assert_eq!(offset(&h, std::ptr::addr_of!(h.features).cast()), 16);
+        assert_eq!(
+            offset(&h, std::ptr::addr_of!(h.features_required).cast()),
+            24
+        );
+        let _ = b;
+    }
+
+    #[test]
+    fn abi_header_v1_matches_consts() {
+        let h = AbiHeader::v1();
+        assert_eq!(h.size, 32);
+        assert_eq!(h.abi_major, crate::ABI_MAJOR);
+        assert_eq!(h.abi_minor, crate::ABI_MINOR);
+        assert_eq!(h.features_required, 0);
+    }
+
+    #[test]
+    fn abi_error_layout() {
+        // uint32_t size + int32_t code + char message[256] = 264，无填充。
+        assert_eq!(size_of::<AbiError>(), 264);
+        let e = zeroed::<AbiError>();
+        assert_eq!(offset(&e, std::ptr::addr_of!(e.code).cast()), 4);
+        assert_eq!(offset(&e, std::ptr::addr_of!(e.message).cast()), 8);
+    }
+
+    #[test]
+    fn runtime_config_layout_head() {
+        // 首字段 hdr 必在偏移 0（版本协商依赖）。
+        let c = zeroed::<RuntimeConfigC>();
+        assert_eq!(offset(&c, std::ptr::addr_of!(c.hdr).cast()), 0);
+        // driver_mode 紧随 hdr（偏移 32）。
+        assert_eq!(offset(&c, std::ptr::addr_of!(c.driver_mode).cast()), 32);
+        // node_id 因 reserved8[7] 对齐到偏移 40。
+        assert_eq!(offset(&c, std::ptr::addr_of!(c.node_id).cast()), 40);
+    }
+
+    #[test]
+    fn runtime_config_total_size() {
+        // 总尺寸锁定（64 位平台）：头 32 + driver/reserved8 8 + node_id 8 + state_dir*2 16 + node_name*2 16
+        // + 四个 u32 16 + overflow/reserved1 8 + monitor_budget 8 + log_fn/user 16 + audit_fn/user 16
+        // + queue_budget/total 16 = 160。
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<RuntimeConfigC>(), 160);
+        let c = zeroed::<RuntimeConfigC>();
+        // state_dir 在偏移 48（头 32 + driver_mode 1 + reserved8 7 + node_id 8）。
+        assert_eq!(offset(&c, std::ptr::addr_of!(c.state_dir).cast()), 48);
+        // 末字段 queue_total_bytes 在 152。
+        assert_eq!(
+            offset(&c, std::ptr::addr_of!(c.queue_total_bytes).cast()),
+            152
+        );
+    }
+
+    #[test]
+    fn runtime_config_ptr_fields_are_thin() {
+        // 指针字段不得含 fat pointer（C ABI 只传瘦指针；Option<fn> 的 None 用 null 表示）。
+        assert_eq!(size_of::<Option<LogFn>>(), size_of::<*const ()>());
+        assert_eq!(size_of::<Option<AuditFn>>(), size_of::<*const ()>());
+    }
+}

@@ -13,5 +13,6 @@ name = "iocomm"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-iocomm.workspace = true
+# 门面包名是 `iocomm`，与本 crate 的 lib 名（也 `iocomm`）在 extern prelude 冲突，故重命名导入为 `facade`。
+facade = { package = "iocomm", path = "../iocomm" }
 iocomm-core.workspace = true

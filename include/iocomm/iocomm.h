@@ -175,7 +175,9 @@ typedef struct iocomm_runtime_config {
      *     另以独占创建占住 <state_dir>/iocomm.owner：若被另一存活进程占用 → CONFLICT。
      *   同进程查重（N-116 / N-100）：不论 node_id 是否显式，runtime_create 都查本进程已存活
      *     Runtime 的 node_id，重复 → CONFLICT（含两个 node_id==0 共用同一 state_dir 派生撞车）。
-     *   v1 不做任何主机级派生（machine-id / 主机名 / MAC 均不参与）。 */
+     *   v1 不做任何主机级派生（machine-id / 主机名 / MAC 均不参与）。
+     *   M1 实现状态（2026-12-08）：自动派生尚未落地——node_id == 0 当前一律 runtime_create → INVALID_ARGUMENT
+     *     （显式配置是唯一可用入口）；派生落地后上述自动模式方生效。 */
     uint64_t node_id;
     const char* state_dir;         /* 自动 node_id 的落盘目录；node_id == 0 时不可为 NULL */
     uint64_t    state_dir_len;

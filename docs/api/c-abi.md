@@ -203,7 +203,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free。
 
 | 函数族 | 可能的错误码（`OK` 除外） |
 |---|---|
-| `iocomm_runtime_create` | `INVALID_ARGUMENT`（`cfg` 为 NULL / `max_message_size > 1 GiB` 或 **< 56 B**（见 §6.0）/ `queue_budget_bytes` 或 `queue_total_bytes` 非 0 且 **< 1 KiB** / **`max_handles > 16777215`**（句柄索引 24 位，见 §6.0）/ 枚举非法 / **`node_id == 0` 时 `state_dir` 为空或不可写**）、`CONFLICT`（**两种**：① `node_id == 0` 时 `state_dir` 的名字文件已被**另一存活进程**占用；② **同进程**已存活 Runtime 配成相同 `node_id`——**不论 `node_id` 是否显式**（含两个 `node_id == 0` 共用 `state_dir` 派生撞车）。均见 `runtime_config.node_id` 注释；②为 2026-12-02 N-116 补，与 N-100 fail-fast 裁决一致）、`RESOURCE_EXHAUSTED`（**本进程存活 Runtime 已达 255 个**，Runtime 标签耗尽，见架构 §5.1）、`INTERNAL` |
+| `iocomm_runtime_create` | `INVALID_ARGUMENT`（`cfg` 为 NULL / `max_message_size > 1 GiB` 或 **< 56 B**（见 §6.0）/ `queue_budget_bytes` 或 `queue_total_bytes` 非 0 且 **< 1 KiB** / **`max_handles > 16777215`**（句柄索引 24 位，见 §6.0）/ 枚举非法 / **`node_id == 0`——当前实现（M1 骨架）尚未落自动派生，一律 `INVALID_ARGUMENT`**（契约终态：`state_dir` 为空/不可写或派生失败才是 `INVALID_ARGUMENT`，见 § 配置结构）、`CONFLICT`（**两种**：① `node_id == 0` 时 `state_dir` 的名字文件已被**另一存活进程**占用；② **同进程**已存活 Runtime 配成相同 `node_id`——**不论 `node_id` 是否显式**（含两个 `node_id == 0` 共用 `state_dir` 派生撞车）。均见 `runtime_config.node_id` 注释；②为 2026-12-02 N-116 补，与 N-100 fail-fast 裁决一致）、`RESOURCE_EXHAUSTED`（**本进程存活 Runtime 已达 255 个**，Runtime 标签耗尽，见架构 §5.1）、`NOT_SUPPORTED`（**`hdr.abi_major` 不符 / `hdr.features_required` 不满足**（§3.4 通用规则；2026-12-08 补登）/ **`driver_mode == OWNED`——当前实现（M1 骨架）尚无托管 IO 线程，返回 `NOT_SUPPORTED`**（owned 完整语义见 §4/§5；随 IO 线程子系统落地后移除本条，**属临时实现缺口、非契约变更**；2026-12-08 补登））、`INTERNAL` |
 | `iocomm_runtime_start` | `STALE_HANDLE`、`INTERNAL`（Running 上重复调用幂等 `OK`）；**Stopped 下见下行**（`CLOSED`）。**无 `WOULD_DEADLOCK`、无 `TIMEOUT`、无 `WOULD_BLOCK`**——它不等待任何东西（manual 下只做状态迁移、不启动线程，见 §4） |
 | `iocomm_runtime_drain` | `STALE_HANDLE`、`WOULD_BLOCK`（**manual 模式**下仍有在途操作，见下方注释）、`TIMEOUT`（**owned 模式**等满 `timeout_ms` 仍未收敛；此时**不保证已排空**）、`WOULD_DEADLOCK`（**`timeout_ms > 0` 且在 loop 线程或回调内**——owned 下它要等 IO 线程收敛，等待即自锁；`timeout_ms == 0` 不等待，**不返回此码**）、`INTERNAL`（Stopped 下合法） |
 | `iocomm_runtime_stop` | `STALE_HANDLE`、`TIMEOUT`、`WOULD_DEADLOCK`（**loop 线程或回调内**且 `timeout_ms > 0`——它要等 IO 收敛，等待即自锁；`timeout_ms == 0` 不等待，**不返回此码**）、`INTERNAL`（Stopped 下幂等） |
@@ -321,7 +321,9 @@ typedef struct iocomm_runtime_config {
      *    （两个 node_id == 0 共用同一 state_dir 派生撞车亦属此类）。见架构 §6.4b 文件名行。
      *  **v1 不做任何主机级派生**（machine-id / MachineGuid / 主机名 / MAC 均不参与）：
      *  主机级纯函数会让同机多进程得到同一 NodeId（违反「每 Runtime 独立」），
-     *  掺随机盐又会让重启后 NodeId 变化（违反 FR-9.1）。只读文件系统请显式配置 node_id。 */
+     *  掺随机盐又会让重启后 NodeId 变化（违反 FR-9.1）。只读文件系统请显式配置 node_id。
+     *  **M1 实现状态（2026-12-08）**：当前实现尚未落 `node_id == 0` 的自动派生——一律返回
+     *    `INVALID_ARGUMENT`（显式配置是唯一可用入口）。派生落地后，本节描述的自动模式方生效；派生逻辑随独立子系统补齐。 */
     uint64_t node_id;
     const char* state_dir;         /* 自动 node_id 的落盘目录；node_id == 0 时**不可为 NULL**（见上） */
     uint64_t    state_dir_len;
