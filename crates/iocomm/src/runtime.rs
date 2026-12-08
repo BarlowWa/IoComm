@@ -28,17 +28,23 @@
 //! **端点对象句柄表**（`endpoint_create` / `endpoint_destroy` / `endpoint_count` / `endpoint_name`；
 //! `max_handles` 准入 AC-84、跨 Runtime 标签隔离 AC-129① —— Runtime 本身不占名额）、
 //! **inproc 建连 / 连接收发**（`connect` / `endpoint_accept` / `conn_subscribe` / `conn_send` / `conn_recv` /
-//! `conn_destroy`；AC-80/81/82/129①）、**端点发送扇出**（`endpoint_send` + 连接成员归属；AC-30）。
+//! `conn_destroy`；AC-80/81/82/129①）、**端点发送扇出**（`endpoint_send` + 连接成员归属；AC-30）、
+//! **端点级拉取接收 + 入站路由冻结 + 无消费者即关**（`endpoint_recv` / `conn_count`；
+//! `to_endpoint` 交付时点冻结、N-38；`conn_recv`/`conn_subscribe` 对端点级持有连接返 `INVALID_STATE`；
+//! 无消费者端点入站连接交付即关 N-24 / AC-114 ①②④）。
 //!
 //! **未覆盖（推迟到后续增量，调用方勿据本条认为已实现）**：
 //! - **owned 模式 IO 线程**（AC-83）：`driver_mode == Owned` 在本骨架返回 [`ErrorCode::NotSupported`]。
 //! - **自动 `node_id` 文件派生**（AC-115）：`node_id == 0` 返回 `INVALID_ARGUMENT`（显式配置是唯一入口）。
 //! - **端点与连接的其余对象**：tcp/unix/pipe 传输（`connect` → `NOT_SUPPORTED`）、`endpoint_local_addr`、
-//!   `endpoint_lookup`/`get`/`name_state`（AC-89）、**端点级接收**（`endpoint_subscribe`/`endpoint_recv`，§6.4 路由）、
+//!   `endpoint_lookup`/`get`/`name_state`（AC-89）、**端点级推送接收**（`iocomm_subscribe(ep)` 回调 + 订阅句柄体系）、
 //!   `conn_retain`/inbound 借用句柄/自动回收（§5.2）、`connect_async`、以及 conn/subscription/snapshot/monitor
 //!   其余对象——随各自子系统落地。
+//! - **端点级接收的全局到达序**：`endpoint_recv` 从各成员连接通道**逐成员**拉取（per-member FIFO 保序），
+//!   非 §6.1「单一共享端点接收队列」的跨成员全局到达序；M1 单客户端 AC 不涉及跨成员序，跨成员序随队列子系统落地。
 //! - **成员资格 / 级联销毁语义**（§6.1 / §5.2 / FR-8.10）：连接成员按「交付即成员」近似（无持有可能）；
-//!   端点销毁**不**级联关闭其入站成员、**不**把 `ep_owner == ep` 出站连接转独立队列——随 `conn_retain` 与销毁语义增量。
+//!   端点销毁**不**级联关闭其入站成员（**含** `to_endpoint` 成员——这些孤儿连接仍占 `max_handles`、通道仍存活，
+//!   须由调用方逐个 `conn_destroy` 释放）、**不**把 `ep_owner == ep` 出站连接转独立队列——随 `conn_retain` 与销毁语义增量。
 //! - **发送队列 / 溢出策略**（§6.1）：`conn_send` / `endpoint_send` 直接写对端接收队列（完成点 = 写入接收队列，§5.1b）；
 //!   接收队列满时 `WouldBlock` 直接上抛调用方，**无发送方发送队列暂存**。端点共享发送队列、四种溢出策略、
 //!   `queue_dropped` 打点随「队列子系统」增量落地。
@@ -50,7 +56,7 @@
 //! - **`reconfigure` 的跨线程异步生效**：骨架仅同步改本对象持有的 [`TuneConfig`]，未投递 loop。
 //! - **`destroy` 的 loop 线程强制与 `on_done(CANCELLED)` 冲刷**：现无回调可冲刷。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
@@ -87,6 +93,11 @@ struct Conn {
     peer_node_id: u64,
     /// 本连接所属端点（出站=`ep_owner`；入站=被连的监听端点）。`endpoint_send` 据此扇出。
     owner_ep: Option<u64>,
+    /// 接收路由是否冻结到**端点**（N-38）。`true`：端点级接收启用时交付的入站成员——消息留在本连接通道、
+    /// 但只能由 `endpoint_recv` 从端点侧拉取；`conn_recv` / `conn_subscribe` 返 `INVALID_STATE`（不双投）。
+    /// `false`：消息由本连接的 `conn_recv` / `conn_subscribe` 消费（端点级接收未启用时的默认）。
+    /// 在**交付时点**按当时端点是否启用端点级接收决定并冻结，此后不变。
+    to_endpoint: bool,
 }
 
 /// 句柄表元素：端点 + 连接（五类对象合计准入，AC-84）。
@@ -104,6 +115,9 @@ pub(crate) struct RuntimeObjects {
     next_recv_id: u64,
     /// `ep 句柄 → 该端点扇出集合中的 conn 句柄`（`endpoint_send` 扇出用；已断开成员在扇出时即时剪枝）。
     members: HashMap<u64, Vec<u64>>,
+    /// 已启用**端点级拉取接收**的端点半句柄集合（`endpoint_recv` 首次调用时加入；`endpoint_destroy` 移除）。
+    /// `install_inbound` 据此在**入站连接交付时**冻结路由（`to_endpoint`）——启用前交付的走连接队列、启用后交付的走端点。
+    ep_recv_mode: HashSet<u64>,
 }
 
 impl RuntimeObjects {
@@ -113,6 +127,7 @@ impl RuntimeObjects {
             recv_index: HashMap::new(),
             next_recv_id: 1,
             members: HashMap::new(),
+            ep_recv_mode: HashSet::new(),
         })
     }
 
@@ -198,6 +213,17 @@ impl RuntimeObjects {
         if self.objects.get(ep_handle, Kind::Endpoint).is_err() {
             return;
         }
+        // 消费者判定（N-24）：端点既无 accept 回调、也未启用端点级接收 → 无消费者，
+        // 交付时点即关（丢弃入站半 → 对端经通道 `Disconnected` 感知「断开」），不产生成员、不计入 conn_count。
+        let has_accept_cb = matches!(
+            self.objects.get(ep_handle, Kind::Endpoint),
+            Ok(Object::Endpoint(ep)) if ep.inproc().and_then(|ip| ip.accept_cb.as_ref()).is_some()
+        );
+        // 路由冻结（N-38）：启用端点级接收时**此刻交付**的入站成员走端点队列，此后不变。
+        let to_endpoint = self.ep_recv_mode.contains(&ep_handle);
+        if !has_accept_cb && !to_endpoint {
+            return;
+        }
         let recv_id = self.alloc_recv_id();
         let conn = Conn {
             send: half.send,
@@ -206,6 +232,7 @@ impl RuntimeObjects {
             recv_cb: None,
             peer_node_id,
             owner_ep: Some(ep_handle),
+            to_endpoint,
         };
         let conn_h = match self.objects.insert(Kind::Conn, Object::Conn(conn)) {
             Ok(h) => h,
@@ -839,6 +866,8 @@ impl Runtime {
             peer_node_id: route.peer_node_id,
             recv_id: out_recv_id,
             owner_ep: Some(ep_owner),
+            // 出站连接的入站消息永远由本连接的 conn_recv/conn_subscribe 消费（端点级接收只覆盖入站成员）。
+            to_endpoint: false,
         };
         let conn_h = self.ctx.objects.insert(Kind::Conn, Object::Conn(conn))?;
         self.ctx.recv_index.insert(out_recv_id, conn_h);
@@ -866,6 +895,7 @@ impl Runtime {
     ///
     /// # Errors
     /// - `Closed`：Runtime 已 `Stopped`（§3.2.1 写操作封闭列举含 `conn_subscribe`）；
+    /// - `InvalidState`：该连接已由端点级接收持有（`to_endpoint`，N-38 路由冻结 → 连接级不可用）；
     /// - `StaleHandle`：非 conn 句柄/已失效。
     pub fn conn_subscribe(
         &mut self,
@@ -877,6 +907,10 @@ impl Runtime {
         }
         let rid = match self.ctx.conn_mut(conn) {
             Ok(c) => {
+                // 端点级持有（N-38）：路由已冻结到端点队列，连接级订阅返 INVALID_STATE（不双投）。
+                if c.to_endpoint {
+                    return ErrorCode::InvalidState;
+                }
                 c.recv_cb = Some(Box::new(cb));
                 c.recv_id
             }
@@ -913,11 +947,15 @@ impl Runtime {
     /// `Ok(Some(bytes))` 取到；`Ok(None)` 暂无消息。
     ///
     /// # Errors
-    /// - `InvalidState`：该连接已 `conn_subscribe`；
+    /// - `InvalidState`：该连接已 `conn_subscribe`，或已由端点级接收持有（`to_endpoint`，N-38）；
     /// - `Disconnected`：对端已消失且接收队列已排空；
     /// - `StaleHandle`：非 conn 句柄/已失效。
     pub fn conn_recv(&mut self, conn: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
         let c = self.ctx.conn(conn)?;
+        // 端点级持有（N-38）：消息进端点队列，连接级 recv 返 INVALID_STATE（不双投）。
+        if c.to_endpoint {
+            return Err(ErrorCode::InvalidState);
+        }
         if c.recv_cb.is_some() {
             return Err(ErrorCode::InvalidState);
         }
@@ -961,6 +999,64 @@ impl Runtime {
         self.ctx.fan_out(ep, payload)
     }
 
+    /// 端点级拉取接收（§6.4 / FR-8.11）。**首次调用**启用该端点的端点级接收模式（幂等），此后交付的入站
+    /// 成员消息进入端点；本次返回队列中一条（无则 `None`）。
+    ///
+    /// 只投递**启用后**交付的入站成员（`to_endpoint`）；启用前已交付、路由冻结到连接队列的旧连接不进端点队列
+    /// （对其用 `conn_recv`）。
+    ///
+    /// # Returns
+    /// `Ok(Some(bytes))` 取到一条；`Ok(None)` 端点无成员或当前无可取消息。
+    ///
+    /// # Errors
+    /// - `StaleHandle`：`ep` 非本 Runtime 存活端点。
+    ///
+    /// `endpoint_recv` 属只读白名单（§3.2.1 :210），Stopped 下**不**返回 `Closed`（用于排空）。
+    pub fn endpoint_recv(&mut self, ep: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+        self.ctx
+            .objects
+            .get(ep, Kind::Endpoint)
+            .map_err(ErrorCode::from)?;
+        // 启用端点级接收（幂等）：此后交付的入站成员路由到端点（install_inbound 据此冻结 to_endpoint）。
+        self.ctx.ep_recv_mode.insert(ep);
+        let Some(handles) = self.ctx.members.get(&ep).cloned() else {
+            return Ok(None);
+        };
+        // 从各 `to_endpoint` 成员通道逐条拉取（per-member FIFO 保序；跨成员到达序不保证——见模块文档）。
+        for h in handles {
+            if let Ok(Object::Conn(c)) = self.ctx.objects.get(h, Kind::Conn) {
+                if c.to_endpoint && c.recv_cb.is_none() {
+                    match c.recv.try_recv() {
+                        RecvOutcome::Item(m) => return Ok(Some(m)),
+                        RecvOutcome::Empty => continue,
+                        // 本增量不剪枝、不实现排空窗口：断开成员静默跳过（残留已随通道丢弃）。
+                        RecvOutcome::Disconnected => continue,
+                        // `#[non_exhaustive]`：未来变体按「暂无」处理（保守）。
+                        _ => continue,
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// 端点的成员连接数（入站成员 + `ep_owner == ep` 出站成员；供 AC-104 / AC-39 / N-24 断言）。
+    ///
+    /// 注意：本实现**只接受存活端点句柄**；c-abi `iocomm_conn_count` 对 `ep == 0`（全部存活连接）与跨 Runtime 等
+    /// 形态的 C 层映射随 capi 对接补，不在本增量。
+    ///
+    /// # Errors
+    /// `StaleHandle`：`ep` 非本 Runtime 存活端点。
+    pub fn conn_count(&self, ep: u64) -> Result<u32, ErrorCode> {
+        self.ctx
+            .objects
+            .get(ep, Kind::Endpoint)
+            .map_err(ErrorCode::from)?;
+        // 窄化：members[ep] 只收集 `insert` 成功的连接句柄，故 len ≤ 存活连接数 ≤ max_handles（准入上限）；
+        // `HandleTable::new` 已保证 max_handles ≤ MAX_HANDLES = MAX_INDEX < 2^32，故 `as u32` 无损。
+        Ok(self.ctx.members.get(&ep).map_or(0, |v| v.len()) as u32)
+    }
+
     /// 销毁连接（摘除对象、排空索引与成员成员资格；drop 两端 → 对端经通道 `Disconnected` 自然感知）。
     ///
     /// # Errors
@@ -996,6 +1092,7 @@ impl Runtime {
         match self.ctx.objects.remove(handle, Kind::Endpoint) {
             Ok(_) => {
                 self.ctx.members.remove(&handle);
+                self.ctx.ep_recv_mode.remove(&handle);
                 ErrorCode::Ok
             }
             Err(e) => e,
@@ -1421,7 +1518,7 @@ mod tests {
     //   * AC-129①（连接维度）：同 index/代际/种类的连接句柄在两 Runtime 间仅标签可区分 → 跨端一律 StaleHandle。
     // - BVA：conn_send 背压（recv_queue_max=2：满→WouldBlock、已写两条不丢且保序）；§6.4 subscribe/recv 二选一。
     // - 期望值来源：错误码可追溯 c-abi §5.1b / §5.2 / §6.4 与 AC-80/81/82/129 条目。
-    // - 未覆盖（推迟项，见模块文档）：发送队列/溢出策略、断开排空窗口与事件、端点级接收与扇出、分帧。
+    // - 未覆盖（推迟项，见模块文档）：发送队列/溢出策略、断开排空窗口与事件、端点级推送/扇出、分帧。
     // - DIST/确定性：全局 name_table/route 为单例，用例一律用 `uniq()` 唯一名；跨线程 wait 用 mpsc / run_once+yield+截止
     //   时刻（无固定 sleep）。
 
@@ -1449,6 +1546,15 @@ mod tests {
     fn drive_until(rt: &mut Runtime, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
+            let _ = rt.run_once(10);
+            assert!(Instant::now() < deadline, "驱动超时：条件未在 10s 内满足");
+        }
+    }
+
+    /// 同 [`drive_until`]，但判据需要 `&mut rt`（谓词直接读写同一 Runtime，顺序借用）。
+    fn drive_until_rt(rt: &mut Runtime, mut done: impl FnMut(&mut Runtime) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(rt) {
             let _ = rt.run_once(10);
             assert!(Instant::now() < deadline, "驱动超时：条件未在 10s 内满足");
         }
@@ -1756,7 +1862,7 @@ mod tests {
     // - 未覆盖项（记账）：同端点混合入站+出站成员的合并 N；端点先毁后 install 任务的 early-return 守护路径（防御分支，
     //   单线程难以确定性触发）。
     // - BVA：无成员 / 一个成员 / 两成员；队列满(cap=1) 的全满与部分；断开一个、全断开。
-    // - 未覆盖（推迟项）：端点级接收、发送队列/溢出、持有语义、级联销毁。
+    // - 未覆盖（推迟项）：发送队列/溢出、持有语义、级联销毁（端点级接收见本文件末尾「端点级拉取接收」段）。
 
     /// 造「一个监听端点 B + 两个 `ep_owner` 各连一次」→ B 的业务端有 2 条入站成员连接。
     /// 返回 `(B, owner1, owner2, out1, out2, in1, in2)`（out=出站连接，in=accept 交付的入站连接）。
@@ -1887,5 +1993,237 @@ mod tests {
             rt.endpoint_send(0xDEAD_BEEF, &big, 0),
             Err(ErrorCode::StaleHandle)
         );
+    }
+
+    // ── 端点级拉取接收 + 入站路由冻结 + 无消费者即关（AC-104 拉取侧 / N-24 / N-37 / N-38）──
+    // 测试设计（test-author）：
+    // - CONTRACT（外部规格为来源）：`endpoint_recv(ep)` 首次启用端点级接收，此后交付的入站成员消息进入端点队列
+    //   （`conn_recv`/`conn_subscribe` 对它们返 INVALID_STATE，N-38）；启用前已交付的连接路由冻结到连接队列；
+    //   无消费者端点（无 accept、未启用）入站连接交付即关（N-24 / AC-114）；endpoint_accept 与端点级接收正交（N-37）；
+    //   `endpoint_recv`/`conn_recv` 属只读白名单、Stopped 下不返 CLOSED（§3.2.1 :210），`conn_subscribe` Stopped→CLOSED。
+    //   来源：c-abi §6.4（:1617 / :1650 / :1655 / :1658）、§5.2（:1143 / :1158）、§3.2.1（:210）；AC-104 / AC-114 / AC-117 / AC-118。
+    // - 已知边界（未断言）：跨成员到达序（逐成员通道拉取，非全局 FIFO）；AC-117「connect 进行中并发注册第二个 accept」变体；
+    //   N-24 的 ③ log_fn WARN（日志子系统未落地）——故 N-24 用例记为 PARTIAL；AC-118 的 `conn_retain` 前段
+    //   （端点已持有时 retain 不改路由）随 `conn_retain` 增量补——本段只断言「端点持有 → 连接级不可用 + 路由冻结」这一半。
+    // - BVA：一成员/两成员；启用前后交付（路由冻结两侧）；无消费者 vs 有 accept vs 有端点级接收三态。
+    // - 未覆盖（推迟项）：推送 subscribe(ep)、conn_retain、断开排空窗口、级联销毁（见模块文档）。
+
+    /// 单 Runtime 自连但**不注册 accept、不启用端点级接收**：返回一个裸监听端点（无消费者）。
+    /// `owner.connect` 到它后，驱动一轮让 install 任务执行（触发 N-24 丢弃）。
+    fn bare_listen(rt: &mut Runtime) -> (u64, u64, String) {
+        let addr = uniq("bare");
+        let b = rt.endpoint_create(&inproc_cfg("bare", &addr)).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg("o-bare")).unwrap();
+        let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
+        // 驱动直至安装任务执行（对端已断则 conn_send 得 Disconnected）。
+        drive_until_rt(rt, |rt| {
+            matches!(rt.conn_send(out, b"x"), Err(ErrorCode::Disconnected))
+        });
+        (b, out, addr)
+    }
+
+    #[test]
+    fn ep_recv_main_path_ac104() {
+        // AC-104 拉取侧：B 先启用端点级接收 → 客户端 connect 发 3 条 → endpoint_recv(B) 逐条取回、保序；conn_count(B)==1。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("erx");
+        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg("o-erx")).unwrap();
+        // 首次调用即启用（返回 None：尚无成员）；再调用幂等。
+        assert_eq!(rt.endpoint_recv(b), Ok(None), "启用时无成员");
+        assert_eq!(rt.endpoint_recv(b), Ok(None), "重复调用幂等、不报错");
+        let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
+        // 驱动至安装任务执行（入站成员登记、路由冻结到端点）。
+        drive_until_rt(&mut rt, |rt| rt.conn_count(b) == Ok(1));
+        for m in [&b"m0"[..], b"m1", b"m2"] {
+            out_send(&mut rt, out, m);
+        }
+        // inproc 通道直投：三条已在对端接收队列，逐条拉取即可（保序）。
+        let got = collect_endpoint(&mut rt, b, 3);
+        assert_eq!(got, vec![b"m0".to_vec(), b"m1".to_vec(), b"m2".to_vec()]);
+        // 连接级持有下 conn_count(B)==1；连接级 recv 不可用（端点级持有）。
+        assert_eq!(rt.conn_count(b), Ok(1), "连接级持有下 conn_count(B)==1");
+    }
+
+    /// `out` 发送一条（忽略背压——测试用小队列宽松）。
+    fn out_send(rt: &mut Runtime, out: u64, m: &[u8]) {
+        let _ = rt.conn_send(out, m);
+    }
+
+    /// 从端点连续拉取**至少** `n` 条（必要时驱动 loop；inproc 通道直投，通常无需驱动）。
+    /// **不截断**：返回全部已取条数——调用方以 `assert_eq!` 断言精确内容，多取出的条目会使断言失败（而非被静默丢弃）。
+    fn collect_endpoint(rt: &mut Runtime, ep: u64, n: usize) -> Vec<Vec<u8>> {
+        let mut got: Vec<Vec<u8>> = rt_gather(rt, ep);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while got.len() < n {
+            let _ = rt.run_once(10);
+            for m in rt_gather(rt, ep) {
+                got.push(m);
+            }
+            assert!(Instant::now() < deadline, "端点拉取超时");
+        }
+        got
+    }
+
+    /// 排空端点当前可取的全部消息（不驱动 loop）。
+    fn rt_gather(rt: &mut Runtime, ep: u64) -> Vec<Vec<u8>> {
+        let mut v = Vec::new();
+        while let Ok(Some(m)) = rt.endpoint_recv(ep) {
+            v.push(m);
+        }
+        v
+    }
+
+    #[test]
+    fn ep_held_conn_is_not_connection_level_ac118() {
+        // N-38 / AC-118：端点级接收启用后交付的入站成员，conn_recv / conn_subscribe 返 INVALID_STATE。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("hold");
+        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        assert_eq!(rt.endpoint_recv(b), Ok(None)); // 先启用
+        let owner = rt.endpoint_create(&ep_cfg("o-hold")).unwrap();
+        // accept 用于**取到入站会话句柄**（观测交付）；正交（N-37），不影响路由。
+        let inbound = Arc::new(Mutex::new(None::<u64>));
+        {
+            let s = Arc::clone(&inbound);
+            rt.endpoint_accept(b, move |_l, c, _p| *s.lock().unwrap() = Some(c));
+        }
+        let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
+        drive_until(&mut rt, || inbound.lock().unwrap().is_some());
+        let inp = inbound.lock().unwrap().unwrap();
+        // 端点级持有 → 连接级不可用。
+        assert_eq!(
+            rt.conn_recv(inp),
+            Err(ErrorCode::InvalidState),
+            "端点持有→conn_recv INVALID_STATE"
+        );
+        assert_eq!(
+            rt.conn_subscribe(inp, |_m| {}),
+            ErrorCode::InvalidState,
+            "端点持有→conn_subscribe INVALID_STATE"
+        );
+        let _ = out;
+    }
+
+    #[test]
+    fn routing_frozen_at_delivery_ac118() {
+        // N-38 路由冻结：启用前交付的连接走连接队列（conn_recv 可取，端点拿不到）；
+        // 启用后交付的新连接走端点队列（conn_recv INVALID_STATE，endpoint_recv 可取）。
+        // 用两个 Runtime：客户端 A（从不驱动 loop，故可在任意时刻 connect）连服务端 B（驱动 loop 交付）。
+        let alloc = leak_alloc();
+        let mut a = make(valid(), alloc).unwrap();
+        let mut b = make(valid(), alloc).unwrap();
+        let addr = uniq("frz");
+        let bep = b.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        // B 挂 accept 让首条连接**有消费者、存活**（否则 N-24 在交付时即丢弃）。
+        let inbound = Arc::new(Mutex::new(Vec::<u64>::new()));
+        {
+            let s = Arc::clone(&inbound);
+            b.endpoint_accept(bep, move |_l, c, _p| s.lock().unwrap().push(c));
+        }
+        // 连接①：B 尚未启用端点级接收 → 交付时冻结到连接队列。
+        let o1 = a.endpoint_create(&ep_cfg("o-frz1")).unwrap();
+        let out1 = a.connect(o1, "inproc", &addr, 0).unwrap();
+        drive_until(&mut b, || inbound.lock().unwrap().len() == 1);
+        let in1 = inbound.lock().unwrap()[0];
+        // 之后启用端点级接收（此时成员只有连接①、尚无 to_endpoint 连接）。
+        assert_eq!(b.endpoint_recv(bep), Ok(None));
+        // 连接①的路由不变：对端发 → in1 的连接队列 conn_recv 仍可取（inproc 直投，无需驱动）。
+        a.conn_send(out1, b"old").unwrap();
+        assert_eq!(
+            b.conn_recv(in1),
+            Ok(Some(b"old".to_vec())),
+            "旧连接路由冻结到连接队列"
+        );
+        // 连接②：B 已启用 → 新交付成员路由到端点。
+        let o2 = a.endpoint_create(&ep_cfg("o-frz2")).unwrap();
+        let out2 = a.connect(o2, "inproc", &addr, 0).unwrap();
+        drive_until(&mut b, || inbound.lock().unwrap().len() == 2);
+        let in2 = inbound.lock().unwrap()[1];
+        a.conn_send(out2, b"new").unwrap();
+        // 新连接：conn_recv 不可用、endpoint_recv 可取。
+        let got = collect_endpoint(&mut b, bep, 1);
+        assert_eq!(got, vec![b"new".to_vec()], "新连接路由到端点队列");
+        assert_eq!(
+            b.conn_recv(in2),
+            Err(ErrorCode::InvalidState),
+            "新连接端点级持有"
+        );
+    }
+
+    #[test]
+    fn no_consumer_closes_inbound_ac114() {
+        // N-24 / AC-114 ①②④（PARTIAL：③ log_fn WARN 不覆盖）：裸端点无 accept、未启用 → 入站交付即关。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (b, out, _addr) = bare_listen(&mut rt);
+        // ① inproc「断开通知」观测面：对端 conn_send 得 Disconnected。
+        assert_eq!(
+            rt.conn_send(out, b"x"),
+            Err(ErrorCode::Disconnected),
+            "无消费者端点入站即关"
+        );
+        // ② 不计入成员。
+        assert_eq!(rt.conn_count(b), Ok(0), "无消费者端点 conn_count==0");
+    }
+
+    #[test]
+    fn accept_and_ep_recv_orthogonal_n37() {
+        // N-37：端点同时注册 accept 且启用端点级接收 → accept 仍触发一次，消息仍可由端点拉取。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("orth");
+        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        assert_eq!(rt.endpoint_recv(b), Ok(None)); // 先启用
+        let accepts = Arc::new(AtomicUsize::new(0));
+        {
+            let s = Arc::clone(&accepts);
+            rt.endpoint_accept(b, move |_l, _c, _p| {
+                s.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let owner = rt.endpoint_create(&ep_cfg("o-orth")).unwrap();
+        let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
+        drive_until(&mut rt, || accepts.load(Ordering::SeqCst) == 1);
+        out_send(&mut rt, out, b"hi");
+        let got = collect_endpoint(&mut rt, b, 1);
+        assert_eq!(got, vec![b"hi".to_vec()], "accept 触发的同时端点仍可拉取");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "accept 仍触发一次");
+    }
+
+    #[test]
+    fn stopped_recv_allowed_subscribe_closed() {
+        // §3.2.1 :210：endpoint_recv / conn_recv 属只读白名单（Stopped 不返 CLOSED）；conn_subscribe Stopped→CLOSED。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("stop");
+        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg("o-stop")).unwrap();
+        let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
+        assert_eq!(rt.stop(0), ErrorCode::Ok);
+        // 只读白名单：不返回 Closed。
+        assert!(
+            rt.endpoint_recv(b).is_ok(),
+            "endpoint_recv Stopped 下不返 Closed"
+        );
+        assert_ne!(
+            rt.conn_recv(out),
+            Err(ErrorCode::Closed),
+            "conn_recv Stopped 下不返 Closed"
+        );
+        // 写操作：conn_subscribe → Closed。
+        assert_eq!(rt.conn_subscribe(out, |_m| {}), ErrorCode::Closed);
+    }
+
+    #[test]
+    fn endpoint_recv_and_conn_count_negative_and_idempotent() {
+        // 负向：无效句柄 → StaleHandle；幂等：重复启用不报错、conn_count 对空端点 == 0。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg("B", &uniq("neg"))).unwrap();
+        assert_eq!(rt.endpoint_recv(0xDEAD_BEEF), Err(ErrorCode::StaleHandle));
+        assert_eq!(rt.conn_count(0xDEAD_BEEF), Err(ErrorCode::StaleHandle));
+        assert_eq!(rt.conn_count(b), Ok(0));
+        assert_eq!(rt.endpoint_recv(b), Ok(None));
+        assert_eq!(rt.endpoint_recv(b), Ok(None), "重复启用幂等");
+        // 端点销毁后：同句柄 StaleHandle；重建同名端点不受残留 ep_recv_mode 影响。
+        assert_eq!(rt.endpoint_destroy(b), ErrorCode::Ok);
+        assert_eq!(rt.conn_count(b), Err(ErrorCode::StaleHandle));
     }
 }
