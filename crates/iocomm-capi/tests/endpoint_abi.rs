@@ -1,0 +1,571 @@
+//! 端到端集成测试：经真正的 `#[no_mangle] extern "C"` 入口驱动端点对象层 + 热重配置。
+//!
+//! 设计要点：
+//! - **黑盒**：只经 C 入口观测（返回码、`endpoint_count`、句柄值），不读门面内部状态。
+//! - **独立二进制 + 串行**：本文件是独立测试进程（与 `runtime_abi.rs` 不共享进程级标签池），
+//!   内部用 [`LOCK`] 串行「建 Runtime」用例，[`Guard`] 在 Drop（含断言 panic 路径）销毁 Runtime。
+
+use std::ffi::c_char;
+use std::mem::size_of;
+use std::sync::{Mutex, MutexGuard};
+
+use iocomm::abi::{AbiError, AbiHeader, EndpointConfigC, RuntimeConfigC, TuneConfigC};
+use iocomm_core::error::ErrorCode;
+
+// 外部符号由 capi crate 的 `#[no_mangle]` 提供；此处按 C 签名声明。
+extern "C" {
+    // —— 复用运行时控制面（建 / 销毁 / 启动 / 停止 Runtime）——
+    fn iocomm_runtime_create(
+        cfg: *const RuntimeConfigC,
+        out_rt: *mut u64,
+        err: *mut AbiError,
+    ) -> i32;
+    fn iocomm_runtime_destroy(rt: u64);
+    fn iocomm_runtime_stop(rt: u64, timeout_ms: u64, err: *mut AbiError) -> i32;
+    // —— 本批新增 ——
+    fn iocomm_runtime_reconfigure(rt: u64, cfg: *const TuneConfigC, err: *mut AbiError) -> i32;
+    fn iocomm_endpoint_create(
+        rt: u64,
+        cfg: *const EndpointConfigC,
+        out_ep: *mut u64,
+        err: *mut AbiError,
+    ) -> i32;
+    fn iocomm_endpoint_destroy(rt: u64, ep: u64, err: *mut AbiError) -> i32;
+    fn iocomm_endpoint_count(rt: u64) -> u32;
+}
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sentinel() -> AbiError {
+    AbiError {
+        size: 0xDEAD,
+        code: 0x7FFF,
+        message: [0x5A as c_char; 256],
+    }
+}
+
+fn hdr<T>() -> AbiHeader {
+    AbiHeader {
+        size: size_of::<T>() as u32,
+        abi_major: 1,
+        abi_minor: 0,
+        reserved0: 0,
+        features: 0,
+        features_required: 0,
+    }
+}
+
+fn good_runtime_cfg() -> RuntimeConfigC {
+    RuntimeConfigC {
+        hdr: hdr::<RuntimeConfigC>(),
+        driver_mode: 1, // Manual
+        reserved8: [0; 7],
+        node_id: 7,
+        state_dir: std::ptr::null(),
+        state_dir_len: 0,
+        node_name: std::ptr::null(),
+        node_name_len: 0,
+        send_queue_max: 0,
+        recv_queue_max: 0,
+        max_message_size: 0,
+        max_handles: 0,
+        default_overflow_policy: 0,
+        reserved1: [0; 7],
+        monitor_budget_bytes: 0,
+        log_fn: None,
+        log_user: std::ptr::null_mut(),
+        audit_fn: None,
+        audit_user: std::ptr::null_mut(),
+        queue_budget_bytes: 0,
+        queue_total_bytes: 0,
+    }
+}
+
+fn good_ep_cfg() -> EndpointConfigC {
+    EndpointConfigC {
+        hdr: hdr::<EndpointConfigC>(),
+        name: std::ptr::null(),
+        name_len: 0,
+        listen_transport: std::ptr::null(),
+        listen_transport_len: 0,
+        listen_addr: std::ptr::null(),
+        listen_addr_len: 0,
+        flags: 0,
+        queue_limit: 0,
+        iface_index: 0,
+        overflow_policy: 0,
+        publish_local: 0,
+        reserved8: [0; 2],
+        tcp_nodelay: 0,
+        reserved9: [0; 5],
+        listen_backlog: 0,
+        queue_budget_bytes: 0,
+    }
+}
+
+fn good_tune_cfg() -> TuneConfigC {
+    TuneConfigC {
+        hdr: hdr::<TuneConfigC>(),
+        send_queue_max: 0,
+        recv_queue_max: 0,
+        max_message_size: 0,
+        heartbeat_ms: 0,
+        heartbeat_miss_limit: 0,
+        iface_index: 0,
+        overflow_policy: 0,
+        reserved8: [0; 3],
+        discovery_heartbeat_ms: 0,
+        discovery_lease_ms: 0,
+        tcp_nodelay: 0,
+        reserved9: [0; 5],
+        listen_backlog: 0,
+        queue_budget_bytes: 0,
+        queue_total_bytes: 0,
+    }
+}
+
+fn with_name(c: &mut EndpointConfigC, s: &[u8]) {
+    c.name = s.as_ptr() as *const c_char;
+    c.name_len = s.len() as u64;
+}
+
+fn with_listen(c: &mut EndpointConfigC, transport: &[u8], addr: &[u8]) {
+    c.listen_transport = transport.as_ptr() as *const c_char;
+    c.listen_transport_len = transport.len() as u64;
+    c.listen_addr = addr.as_ptr() as *const c_char;
+    c.listen_addr_len = addr.len() as u64;
+}
+
+/// 建 Runtime 并返回 (句柄, 守卫)。**调用方须先持 [`lock`]**。
+fn make_rt() -> (u64, Guard) {
+    let cfg = good_runtime_cfg();
+    let mut rt = 0u64;
+    let mut err = sentinel();
+    // SAFETY: 指针有效。
+    let rc = unsafe { iocomm_runtime_create(&cfg, &mut rt, &mut err) };
+    assert_eq!(rc, 0, "建 Runtime 应成功");
+    assert_ne!(rt, 0);
+    (rt, Guard { rt })
+}
+
+struct Guard {
+    rt: u64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // SAFETY: 句柄有效；destroy 幂等。
+        unsafe { iocomm_runtime_destroy(self.rt) };
+    }
+}
+
+/// 建一个端点，返回 (ep, rc)。不持锁前提：调用方已持 [`lock`] 且有存活 Runtime。
+fn create_ep(rt: u64, cfg: &EndpointConfigC) -> (u64, i32) {
+    let mut ep = 0u64;
+    let mut err = sentinel();
+    let cfg_ptr = cfg as *const EndpointConfigC;
+    // SAFETY: 指针有效。
+    let rc = unsafe { iocomm_endpoint_create(rt, cfg_ptr, &mut ep, &mut err) };
+    (ep, rc)
+}
+
+// ───────────────────────── endpoint_create 成功路径 ─────────────────────────
+
+#[test]
+fn create_outbound_ok_and_count() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-a");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    assert_ne!(ep, 0, "成功应写出非 0 句柄");
+    assert_eq!(unsafe { iocomm_endpoint_count(rt) }, 1);
+}
+
+#[test]
+fn create_inproc_listener_then_duplicate_already_exists() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-listen");
+    with_listen(&mut cfg, b"inproc", b"ep-inproc-x");
+    let (_ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0, "inproc 监听端点应建成功");
+    // 再建同名 inproc → AlreadyExists。
+    let (_ep2, rc2) = create_ep(rt, &cfg);
+    assert_eq!(rc2, ErrorCode::AlreadyExists as i32);
+}
+
+#[test]
+fn create_ok_does_not_write_err() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-ok");
+    let mut ep = 0u64;
+    let mut err = sentinel();
+    let cfg_ptr = &cfg as *const EndpointConfigC;
+    // SAFETY: 指针有效。
+    let rc = unsafe { iocomm_endpoint_create(rt, cfg_ptr, &mut ep, &mut err) };
+    assert_eq!(rc, 0);
+    assert_eq!(err.size, 0xDEAD, "成功路径不应写 err.size");
+}
+
+#[test]
+fn create_stopped_is_closed() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut err = sentinel();
+    // SAFETY: 指针有效。
+    unsafe { assert_eq!(iocomm_runtime_stop(rt, 0, &mut err), 0) };
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-stopped");
+    let (_ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::Closed as i32);
+}
+
+// ───────────────────────── endpoint_create 错误路径 ─────────────────────────
+
+#[test]
+fn create_null_inputs() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let cfg = good_ep_cfg();
+    let mut ep = 0u64;
+    let mut err = sentinel();
+    // out_ep NULL。
+    // SAFETY: 被测输入是 NULL 出参。
+    unsafe {
+        assert_eq!(
+            iocomm_endpoint_create(rt, &cfg as *const _, std::ptr::null_mut(), &mut err),
+            ErrorCode::InvalidArgument as i32
+        );
+    }
+    // cfg NULL。
+    // SAFETY: 被测输入是 NULL 入参。
+    unsafe {
+        assert_eq!(
+            iocomm_endpoint_create(rt, std::ptr::null(), &mut ep, &mut err),
+            ErrorCode::InvalidArgument as i32
+        );
+    }
+}
+
+#[test]
+fn create_bad_abi_headers() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut err = sentinel();
+    // size 过小。
+    let mut cfg = good_ep_cfg();
+    cfg.hdr.size = 8;
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+    // 主版本不符。
+    let mut cfg = good_ep_cfg();
+    cfg.hdr.abi_major = 2;
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::NotSupported as i32);
+    // 必需能力位不满足。
+    let mut cfg = good_ep_cfg();
+    cfg.hdr.features_required = 1;
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::NotSupported as i32);
+    let _ = &mut err;
+}
+
+#[test]
+fn create_enum_and_reserved_fields() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    for set in [
+        (|c: &mut EndpointConfigC| c.flags = 1) as fn(&mut EndpointConfigC),
+        |c| c.publish_local = 2,
+        |c| c.tcp_nodelay = 3,
+        |c| c.overflow_policy = 5,
+    ] {
+        let mut cfg = good_ep_cfg();
+        with_name(&mut cfg, b"ep-enum");
+        set(&mut cfg);
+        let (_e, rc) = create_ep(rt, &cfg);
+        assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+    }
+}
+
+#[test]
+fn create_invalid_name() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    // 空名。
+    let cfg = good_ep_cfg(); // name_len 0
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+    // 含空段 //。
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"a//b");
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+    // 256 B。
+    let mut cfg = good_ep_cfg();
+    let long = vec![b'a'; 256];
+    with_name(&mut cfg, &long);
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+}
+
+#[test]
+fn create_name_length_boundaries() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    // 1 B（最小合法名）→ OK。
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"a");
+    assert_eq!(create_ep(rt, &cfg).1, 0);
+    // 255 B（最大合法名）→ OK。
+    let max = vec![b'a'; 255];
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, &max);
+    assert_eq!(create_ep(rt, &cfg).1, 0);
+    // 256 B 已在 create_invalid_name 覆盖（非法上界）。
+}
+
+#[test]
+fn create_bad_listen_grid_and_unknown_transport() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    // 只给 transport 不给 addr。
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-grid");
+    cfg.listen_transport = b"tcp".as_ptr() as *const c_char;
+    cfg.listen_transport_len = 3;
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+    // 未知 transport。
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-udp");
+    with_listen(&mut cfg, b"udp", b"0.0.0.0:0");
+    let (_e, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, ErrorCode::NotSupported as i32);
+}
+
+#[test]
+fn create_stale_runtime_is_stale_handle() {
+    let _g = lock();
+    let cfg = good_runtime_cfg();
+    let mut rt = 0u64;
+    let mut err = sentinel();
+    // SAFETY: 指针有效。
+    unsafe {
+        assert_eq!(iocomm_runtime_create(&cfg, &mut rt, &mut err), 0);
+        iocomm_runtime_destroy(rt);
+    }
+    let mut epc = good_ep_cfg();
+    with_name(&mut epc, b"ep-stale");
+    let (_e, rc) = create_ep(rt, &epc);
+    assert_eq!(rc, ErrorCode::StaleHandle as i32);
+}
+
+// ───────────────────────── destroy / count ─────────────────────────
+
+#[test]
+fn destroy_then_non_idempotent() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-d");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    assert_eq!(unsafe { iocomm_endpoint_count(rt) }, 1);
+    let mut err = sentinel();
+    // SAFETY: 句柄有效。
+    assert_eq!(unsafe { iocomm_endpoint_destroy(rt, ep, &mut err) }, 0);
+    assert_eq!(unsafe { iocomm_endpoint_count(rt) }, 0);
+    // 重复销毁 → StaleHandle（非幂等）。
+    assert_eq!(
+        unsafe { iocomm_endpoint_destroy(rt, ep, &mut err) },
+        ErrorCode::StaleHandle as i32
+    );
+}
+
+#[test]
+fn destroy_cross_runtime_is_stale() {
+    let _g = lock();
+    let (rt_a, _ga) = make_rt();
+    let (rt_b, _gb) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-x");
+    let (ep, rc) = create_ep(rt_a, &cfg);
+    assert_eq!(rc, 0);
+    let mut err = sentinel();
+    // A 的 ep 句柄传给 B → StaleHandle（句柄含 A 标签）。
+    // SAFETY: 句柄有效。
+    assert_eq!(
+        unsafe { iocomm_endpoint_destroy(rt_b, ep, &mut err) },
+        ErrorCode::StaleHandle as i32
+    );
+    // 在 A 上仍可正常销毁。
+    assert_eq!(unsafe { iocomm_endpoint_destroy(rt_a, ep, &mut err) }, 0);
+}
+
+#[test]
+fn count_two_then_one_and_invalid_rt_zero() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut c1 = good_ep_cfg();
+    with_name(&mut c1, b"ep-1");
+    let (e1, r1) = create_ep(rt, &c1);
+    assert_eq!(r1, 0);
+    let mut c2 = good_ep_cfg();
+    with_name(&mut c2, b"ep-2");
+    let (_e2, r2) = create_ep(rt, &c2);
+    assert_eq!(r2, 0);
+    assert_eq!(unsafe { iocomm_endpoint_count(rt) }, 2);
+    let mut err = sentinel();
+    // SAFETY: 句柄有效。
+    unsafe { assert_eq!(iocomm_endpoint_destroy(rt, e1, &mut err), 0) };
+    assert_eq!(unsafe { iocomm_endpoint_count(rt) }, 1);
+    // 无效 rt → 0（无 err 通道）。
+    assert_eq!(unsafe { iocomm_endpoint_count(0) }, 0);
+    assert_eq!(unsafe { iocomm_endpoint_count(u64::MAX) }, 0);
+}
+
+// ───────────────────────── reconfigure ─────────────────────────
+
+#[test]
+fn reconfigure_happy_and_repeatable() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut err = sentinel();
+    let mut cfg = good_tune_cfg();
+    cfg.send_queue_max = 2048;
+    // SAFETY: 指针有效。
+    unsafe {
+        assert_eq!(iocomm_runtime_reconfigure(rt, &cfg, &mut err), 0);
+        // 重复一次合法配置仍 OK。
+        assert_eq!(iocomm_runtime_reconfigure(rt, &cfg, &mut err), 0);
+    }
+}
+
+#[test]
+fn reconfigure_range_and_enum_errors() {
+    type Setter = fn(&mut TuneConfigC);
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut err = sentinel();
+    let cases: [(Setter, i32); 5] = [
+        (
+            |c| c.max_message_size = 55,
+            ErrorCode::InvalidArgument as i32,
+        ),
+        (
+            |c| c.queue_budget_bytes = 1023,
+            ErrorCode::InvalidArgument as i32,
+        ),
+        (
+            |c| c.queue_total_bytes = 1023,
+            ErrorCode::InvalidArgument as i32,
+        ),
+        (|c| c.overflow_policy = 5, ErrorCode::InvalidArgument as i32),
+        (|c| c.tcp_nodelay = 3, ErrorCode::InvalidArgument as i32),
+    ];
+    for (set, want) in cases {
+        let mut cfg = good_tune_cfg();
+        set(&mut cfg);
+        // SAFETY: 指针有效。
+        assert_eq!(
+            unsafe { iocomm_runtime_reconfigure(rt, &cfg, &mut err) },
+            want
+        );
+    }
+}
+
+#[test]
+fn reconfigure_max_message_size_boundaries() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut err = sentinel();
+    // 56 B（最小合法）与 1 GiB（最大合法）→ OK。
+    for v in [56u32, 1u32 << 30] {
+        let mut cfg = good_tune_cfg();
+        cfg.max_message_size = v;
+        // SAFETY: 指针有效。
+        assert_eq!(
+            unsafe { iocomm_runtime_reconfigure(rt, &cfg, &mut err) },
+            0,
+            "max_message_size={v} 应合法"
+        );
+    }
+    // 上界 +1 非法（55 已在 reconfigure_range_and_enum_errors 覆盖）。
+    let mut cfg = good_tune_cfg();
+    cfg.max_message_size = (1u32 << 30) + 1;
+    // SAFETY: 指针有效。
+    assert_eq!(
+        unsafe { iocomm_runtime_reconfigure(rt, &cfg, &mut err) },
+        ErrorCode::InvalidArgument as i32
+    );
+}
+
+#[test]
+fn reconfigure_null_cfg_and_stale_and_stopped() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut err = sentinel();
+    // cfg NULL。
+    // SAFETY: 被测输入是 NULL。
+    unsafe {
+        assert_eq!(
+            iocomm_runtime_reconfigure(rt, std::ptr::null(), &mut err),
+            ErrorCode::InvalidArgument as i32
+        );
+    }
+    // Stopped → Closed。
+    // SAFETY: 指针有效。
+    unsafe {
+        assert_eq!(iocomm_runtime_stop(rt, 0, &mut err), 0);
+    }
+    let cfg = good_tune_cfg();
+    let mut cfg2 = cfg;
+    cfg2.max_message_size = 2 << 20;
+    // SAFETY: 指针有效。
+    unsafe {
+        assert_eq!(
+            iocomm_runtime_reconfigure(rt, &cfg2, &mut err),
+            ErrorCode::Closed as i32
+        );
+    }
+    // stale runtime → StaleHandle。
+    let mut rt2 = 0u64;
+    let rcfg = good_runtime_cfg();
+    // SAFETY: 指针有效。
+    unsafe {
+        assert_eq!(iocomm_runtime_create(&rcfg, &mut rt2, &mut err), 0);
+        iocomm_runtime_destroy(rt2);
+        assert_eq!(
+            iocomm_runtime_reconfigure(rt2, &good_tune_cfg(), &mut err),
+            ErrorCode::StaleHandle as i32
+        );
+    }
+}
+
+#[test]
+fn reconfigure_ignores_unsupported_fields() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut err = sentinel();
+    let mut cfg = good_tune_cfg();
+    // 门面不收的字段设非零合法值 → 仍 OK（校验后忽略）。
+    cfg.heartbeat_ms = 5000;
+    cfg.heartbeat_miss_limit = 5;
+    cfg.iface_index = 2;
+    cfg.discovery_heartbeat_ms = 1000;
+    cfg.discovery_lease_ms = 3000;
+    cfg.listen_backlog = 256;
+    // SAFETY: 指针有效。
+    assert_eq!(unsafe { iocomm_runtime_reconfigure(rt, &cfg, &mut err) }, 0);
+    let _ = &mut err;
+}

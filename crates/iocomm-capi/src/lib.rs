@@ -3,29 +3,43 @@
 //! 职责（架构 §2）：C ABI，产出 `staticlib` / `cdylib`。依赖 `iocomm`（门面）+ `core`（错误码）。
 //! 对外契约是 `include/iocomm/iocomm.h`（C 头为权威，c-abi.md §3）。
 //!
-//! ## 本批：运行时控制面骨架（M1 首批）
+//! ## 已导出（17 个）：运行时控制面 + 端点对象层
 //!
-//! 导出 13 个 `iocomm_*` 符号：`runtime_{create,destroy,start,stop,drain,run_once,run_for,wakeup,node_id,node_name}`、
-//! `strerror`、`version_string`、`abi_version`。建立后续所有 ABI 共用的地基：`iocomm_error` 填充、opaque 句柄
-//! （`!Send` Runtime 的两平面注册表）、`catch_unwind` 包裹、ABI 头校验。
+//! - **运行时控制面**（10）：`runtime_{create,destroy,start,stop,drain,run_once,run_for,wakeup,node_id,node_name}`；
+//!   加版本/错误串 `strerror`、`version_string`、`abi_version`（3）。
+//! - **本批新增**：`runtime_reconfigure`（第 11 个 `runtime_*`）+ 端点对象层 `endpoint_{create,destroy,count}`（3）。
+//!   合计 `endpoint_*` 3 + `runtime_*` 11 + `strerror`/`version_string`/`abi_version` 3 = **17**。
+//!
+//! 共用地基：`iocomm_error` 填充、opaque 句柄（`!Send` Runtime 的两平面注册表）、`catch_unwind` 包裹、ABI 头校验。
 //!
 //! ## 无 panic 穿越（c-abi.md §1）
 //!
-//! 每个 `#[no_mangle] extern "C"` 入口都在 [`error::catch`] 内：panic → `ICOMM_ERR_INTERNAL`、message 含 `"panic"`。
-//! `destroy`/`strerror`/`version_string`/`abi_version` 无 `err` 通道，仍经 `catch` 包裹（捕获后仅丢弃 panic）。
+//! 每个 `#[no_mangle] extern "C"` 入口都在 [`error::catch`]（或 `count` 用的 [`error::catch_u32`]）内：
+//! panic → `ICOMM_ERR_INTERNAL`、message 含 `"panic"`（无 err 通道者 panic → 安全默认值）。
 //! release `panic = "unwind"` 是 ADR-001 硬约束，保证该承诺成立。
 //!
+//! ## 端点对象层实现口径（PARTIAL）
+//! - **loop-plane 串行**：`endpoint_create/destroy/count` 与 `runtime_reconfigure` 经 `handle::with_loop` 在 loop 面上执行。
+//!   非 loop 线程调用者被串行化（**强于**契约、非放宽），仅在「另一线程正处 `run_once` 内」时阻塞等待；`Stopped` 下仍可用。
+//!   `reconfigure` 因此为**同步**执行（架构 §3.3 的「异步投递」为骨架期简化）。
+//! - **端点句柄**直接复用门面 `HandleTable` 的 `u64`（含 Runtime 标签 + 代际），capi 不设第二套注册表。
+//! - **`endpoint_destroy` 不级联关闭连接**（入站成员 / 出站独立队列迁移均门面推迟）；回调内 `WOULD_DEADLOCK` 本批不产生（无回调通路）。
+//! - **套接字 / 队列 tunables 接受并忽略**：`endpoint_config` 的 `iface_index`/`queue_limit`/`tcp_nodelay`/`listen_backlog`/`overflow_policy`
+//!   与 `tune_config` 的心跳/iface/overflow/discovery/tcp_nodelay/backlog 字段，仅做枚举/保留位校验后接受、**未接线**
+//!   （见行内 `TODO(socket-slice)` / `TODO(callback-slice)`）。
+//!
 //! ## 未覆盖（PARTIAL，调用方勿据本条认为已实现）
-//! - `iocomm_runtime_reconfigure` 与端点 / 连接 / 收发 / 订阅 / 发现 / 监控全部函数——后续切片。
+//! - `endpoint_lookup/get/name_state/local_addr/set_overflow/accept/send(_async)/recv/condition_subscribe`
+//!   与连接 / 收发 / 订阅 / 发现 / 监控全部函数——后续切片。
 //! - owned 模式：门面 `Runtime::new` 对 `Owned` 返 `NotSupported`，C 层转发。
 //! - `node_id == 0` 自动派生：门面拒 `node_id == 0`（`InvalidArgument`），C 层转发；`state_dir` 不解引用。
-//! - `monitor_budget_bytes` / `log_fn` / `audit_fn` / `default_overflow_policy` 仅读取（overflow 做枚举校验），不接线。
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 /// C ABI 公开类型（`#[repr(C)]`），与 `iocomm.h` 逐字段对齐。集成测试亦经此引用以构造入参/断言布局。
 pub mod abi;
 mod config;
+mod endpoint;
 mod error;
 mod handle;
 mod runtime;

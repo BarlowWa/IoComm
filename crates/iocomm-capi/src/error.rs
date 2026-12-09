@@ -71,6 +71,12 @@ pub unsafe fn catch(err: *mut AbiError, f: impl FnOnce() -> ErrorCode) -> i32 {
     }
 }
 
+/// 无 `err` 通道、返回 `u32` 的入口（如 `iocomm_endpoint_count`）的 no-panic 包裹：
+/// panic → `0`（与「无对象」同值——COUNT 的无错误通道契约已接受这种不可区分，AC-95）。
+pub fn catch_u32(f: impl FnOnce() -> u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(0)
+}
+
 /// 把 `ErrorCode` 映射为简短英文消息（写进 `err.message`）。
 pub fn error_msg(code: ErrorCode) -> &'static str {
     match code {

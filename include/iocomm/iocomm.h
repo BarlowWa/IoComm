@@ -249,7 +249,10 @@ int32_t iocomm_runtime_stop(iocomm_runtime_t rt, uint64_t timeout_ms, iocomm_err
 int32_t iocomm_runtime_drain(iocomm_runtime_t rt, uint64_t timeout_ms, iocomm_error* err);
 
 /* 热重配置：只接受通信参数（iocomm_tune_config），不接受创建期参数。
- * max_message_size 非 0 时须落在 56 B – 1 GiB。字段优先级与作用域见 §5.0。 */
+ * max_message_size 非 0 时须落在 56 B – 1 GiB。字段优先级与作用域见 §5.0。
+ * M1 实现状态（2026-12-09）：仅接线 send/recv_queue_max、max_message_size、queue_budget_bytes、queue_total_bytes；
+ * 心跳 / iface_index / overflow_policy / discovery_* / tcp_nodelay / listen_backlog 接受并忽略（未接线）；
+ * 经 loop-plane 同步执行。详见 docs/api/c-abi.md §3.2.1。 */
 typedef struct iocomm_tune_config {
     iocomm_abi_header hdr;
 
@@ -368,10 +371,15 @@ int32_t iocomm_endpoint_create(iocomm_runtime_t rt,
                                const iocomm_endpoint_config* cfg,
                                iocomm_endpoint_t* out_ep,
                                iocomm_error* err);
+/* M1 实现状态（2026-12-09）：tcp_nodelay / overflow_policy 经枚举校验后接受忽略；
+ * iface_index / listen_backlog 原样接受并直接丢弃、不校验；queue_limit 门面有字段但骨架期不校验、不保存。
+ * 均未接线（队列 / 套接字参数未落地）。详见 c-abi.md §3.2.1。 */
 
 /* 销毁本地端点：释放名字锁；入站成员连接优雅关闭；ep_owner==ep 的出站连接转为独立队列继续存活
  * （迁移后 ep_owner 归 0，N-97）；在途异步发送整组取消；订阅/监控者回收；其余消息丢弃。
- * 返回后句柄失效；重复调用 → STALE_HANDLE。任意线程可调用，但不含回调内（回调内 → WOULD_DEADLOCK）。 */
+ * 返回后句柄失效；重复调用 → STALE_HANDLE。任意线程可调用，但不含回调内（回调内 → WOULD_DEADLOCK）。
+ * M1 实现状态（2026-12-09）：WOULD_DEADLOCK（回调内）当前不产生（无回调通路）；不级联关闭入站 / 出站连接，
+ * 且名字锁释放、出站连接迁移、在途异步取消、DROPPED 记录等契约第 1–7 条均未落地。详见 c-abi.md §3.2.1。 */
 int32_t iocomm_endpoint_destroy(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                 iocomm_error* err);
 

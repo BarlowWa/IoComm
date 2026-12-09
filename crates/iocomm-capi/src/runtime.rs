@@ -18,14 +18,18 @@ use std::ffi::c_char;
 use facade::runtime::Runtime;
 use iocomm_core::error::ErrorCode;
 
-use crate::abi::{AbiError, RuntimeConfigC};
+use crate::abi::{AbiError, RuntimeConfigC, TuneConfigC};
 use crate::config;
 use crate::error::catch;
 use crate::handle;
 
 /// 合并两路错误：`with_state`/`with_loop` 的 `Err` = 句柄查找失败；其 `Ok(inner)` = 操作自身的 [`ErrorCode`]。
 /// 两者都必须上抛——**不可丢弃 inner**（否则 `start()` 的 `Closed`、`run_once` 的 `Timeout` 等会被吞成 `Ok`）。
-fn code(r: Result<ErrorCode, ErrorCode>) -> ErrorCode {
+///
+/// 仅适用于「门面返回 `ErrorCode`」的入口（`start`/`stop`/`drain`/`run_once`/`run_for`/`reconfigure`/
+/// `endpoint_destroy`/`wakeup`）。`endpoint_create`（返回 `Result<u64,_>`）与 `endpoint_count`（返回 `u32`）
+/// 的返回形态不同，**不能**套用此 helper。
+pub(crate) fn code(r: Result<ErrorCode, ErrorCode>) -> ErrorCode {
     match r {
         Ok(inner) => inner,
         Err(e) => e,
@@ -236,6 +240,37 @@ pub unsafe extern "C" fn iocomm_runtime_node_name(
             // SAFETY: out_len 非 NULL。
             *out_len = name.len() as u64;
             ErrorCode::Ok
+        })
+    }
+}
+
+/// `int32_t iocomm_runtime_reconfigure(iocomm_runtime_t, const iocomm_tune_config*, iocomm_error*)`
+/// —— 热重配置通信参数（c-abi §4 / §5.0）。
+///
+/// 仅改门面 `TuneConfig` 的 5 个受支持字段（`0` = 保持当前）；范围校验由门面 `validate_tune` 兜底。
+/// `Stopped` → `CLOSED`。门面不支持的字段（心跳 / iface / overflow / discovery / tcp_nodelay / backlog）
+/// 在解码时做枚举校验后忽略。
+///
+/// **实现口径（PARTIAL，见 crate 文档）**：经 loop-plane（`with_loop`）**同步**执行——非 loop 线程调用可能
+/// 阻塞至当前 `run_once` 结束（架构 §3.3 的「异步投递」为骨架期简化）。
+///
+/// # Safety
+/// `cfg` 为 NULL 或有效；`err` 为 NULL 或有效。
+#[no_mangle]
+pub unsafe extern "C" fn iocomm_runtime_reconfigure(
+    rt: u64,
+    cfg: *const TuneConfigC,
+    err: *mut AbiError,
+) -> i32 {
+    // SAFETY: 透传各指针；NULL 由内部判定。
+    unsafe {
+        catch(err, || {
+            let tune = match config::decode_tune(cfg) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            // TODO(callback-slice): 回调落地后，回调内调用须返回 WOULD_DEADLOCK 而非经 loop-plane 重入。
+            code(handle::with_loop(rt, |r| r.reconfigure(&tune)))
         })
     }
 }

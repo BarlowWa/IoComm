@@ -92,6 +92,72 @@ pub struct RuntimeConfigC {
     pub queue_total_bytes: u64,
 }
 
+/// 端点创建配置（`iocomm.h:332-362`，`iocomm_endpoint_config`）。首字段 `hdr`。
+///
+/// 本批解码子集：`hdr` / `name`(+len) / `listen_transport`(+len) / `listen_addr`(+len) /
+/// `flags` / `queue_limit` / `iface_index` / `overflow_policy` / `publish_local` /
+/// `tcp_nodelay` / `listen_backlog` / `queue_budget_bytes`。
+/// `flags` / `publish_local` / `overflow_policy` / `tcp_nodelay` 做枚举/保留位校验；
+/// `iface_index` / `queue_limit` / `tcp_nodelay` / `listen_backlog` / `overflow_policy`
+/// 校验后**接受并忽略**（门面 `EndpointConfig` 不收——队列 / 套接字子系统未落地，见 crate 文档 PARTIAL）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EndpointConfigC {
+    pub hdr: AbiHeader,
+    /// 端点名（§5.1a）：UTF-8 1–255 B、无 NUL、`/` 分层无空段。
+    pub name: *const c_char,
+    pub name_len: u64,
+    /// 监听传输名（`"tcp"` / `"unix"` / `"pipe"` / `"inproc"`）；两者皆空 = 纯出站端点。
+    pub listen_transport: *const c_char,
+    pub listen_transport_len: u64,
+    pub listen_addr: *const c_char,
+    pub listen_addr_len: u64,
+    /// v1 保留字段，无已定义位；任何非 0 位 → `INVALID_ARGUMENT`。
+    pub flags: u32,
+    /// `0` = 用 runtime 默认（门面不收、接受忽略）。
+    pub queue_limit: u32,
+    pub iface_index: u32,
+    /// `ICOMM_OVERFLOW_*`（`0..=4`），`0` = 用 runtime 默认。
+    pub overflow_policy: u8,
+    /// `1` = 同时发布到本机注册表；`publish_local` + `"inproc"` → `INVALID_ARGUMENT`。
+    pub publish_local: u8,
+    pub reserved8: [u8; 2],
+    /// `0` = 默认（开）/ `1` = 开 / `2` = 关；非 0/1/2 → `INVALID_ARGUMENT`。
+    pub tcp_nodelay: u8,
+    pub reserved9: [u8; 5],
+    pub listen_backlog: u16,
+    /// 端点队列字节预算：`0` = 用 runtime 值；非 0 且 < 1 KiB → `INVALID_ARGUMENT`。
+    pub queue_budget_bytes: u64,
+}
+
+/// 运行时热重配置（`iocomm.h:253-281`，`iocomm_tune_config`）。首字段 `hdr`。
+///
+/// 门面 [`TuneConfig`] 只收 5 个字段（`send_queue_max` / `recv_queue_max` / `max_message_size` /
+/// `queue_budget_bytes` / `queue_total_bytes`）；其余字段（心跳 / iface / overflow / discovery /
+/// tcp_nodelay / backlog）**做枚举校验后接受并忽略**（未接线，见 crate 文档 PARTIAL）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TuneConfigC {
+    pub hdr: AbiHeader,
+    /// `0` = 保持当前值。
+    pub send_queue_max: u32,
+    pub recv_queue_max: u32,
+    pub max_message_size: u32,
+    pub heartbeat_ms: u64,
+    pub heartbeat_miss_limit: u64,
+    pub iface_index: u32,
+    /// `ICOMM_OVERFLOW_*`（`0..=4`），`0` = 保持。
+    pub overflow_policy: u8,
+    pub reserved8: [u8; 3],
+    pub discovery_heartbeat_ms: u64,
+    pub discovery_lease_ms: u64,
+    pub tcp_nodelay: u8,
+    pub reserved9: [u8; 5],
+    pub listen_backlog: u16,
+    pub queue_budget_bytes: u64,
+    pub queue_total_bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +239,50 @@ mod tests {
         // 指针字段不得含 fat pointer（C ABI 只传瘦指针；Option<fn> 的 None 用 null 表示）。
         assert_eq!(size_of::<Option<LogFn>>(), size_of::<*const ()>());
         assert_eq!(size_of::<Option<AuditFn>>(), size_of::<*const ()>());
+    }
+
+    #[test]
+    fn endpoint_config_layout() {
+        // 首字段 hdr 必在偏移 0。
+        let c = zeroed::<EndpointConfigC>();
+        assert_eq!(offset(&c, std::ptr::addr_of!(c.hdr).cast()), 0);
+        // 锁定关键字段偏移（64 位）；其余由总尺寸断言兜住。
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.name).cast()), 32);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.name_len).cast()), 40);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.flags).cast()), 80);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.overflow_policy).cast()), 92);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.tcp_nodelay).cast()), 96);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.listen_backlog).cast()), 102);
+            assert_eq!(
+                offset(&c, std::ptr::addr_of!(c.queue_budget_bytes).cast()),
+                104
+            );
+            assert_eq!(size_of::<EndpointConfigC>(), 112);
+        }
+    }
+
+    #[test]
+    fn tune_config_layout() {
+        let c = zeroed::<TuneConfigC>();
+        assert_eq!(offset(&c, std::ptr::addr_of!(c.hdr).cast()), 0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                offset(&c, std::ptr::addr_of!(c.max_message_size).cast()),
+                40
+            );
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.heartbeat_ms).cast()), 48);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.iface_index).cast()), 64);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.overflow_policy).cast()), 68);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.tcp_nodelay).cast()), 88);
+            assert_eq!(offset(&c, std::ptr::addr_of!(c.listen_backlog).cast()), 94);
+            assert_eq!(
+                offset(&c, std::ptr::addr_of!(c.queue_total_bytes).cast()),
+                104
+            );
+            assert_eq!(size_of::<TuneConfigC>(), 112);
+        }
     }
 }
