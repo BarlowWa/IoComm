@@ -1,0 +1,18 @@
+//! 其他平台（macOS 等，产品外但 CI 必编）的跨进程锁占位。
+//!
+//! 这些平台**无**跨进程命名对象（抽象 socket 仅 Linux/Android；命名 mutex 仅 Windows）。
+//! 故退化为**进程内唯一**（本地表在父模块已保证同实例不重复）——`OsLock` 不额外占任何 OS 资源，
+//! 跨进程 `CONFLICT` **在本平台不成立**。见 `docs/platform-support.md`（macOS 不在产品范围）。
+
+use iocomm_core::error::ErrorCode;
+
+/// 占位锁：无 OS 级占名；跨进程唯一性不在本平台成立。
+#[derive(Debug)]
+pub(crate) struct OsLock;
+
+impl OsLock {
+    /// 恒成功（唯一性仅由父模块本地表在单实例内保证）。`name` 不使用。
+    pub(crate) fn try_acquire(_name: &str) -> Result<Self, ErrorCode> {
+        Ok(Self)
+    }
+}

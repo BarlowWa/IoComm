@@ -6,6 +6,7 @@
 //! - [`channel`]：**单向有界内存通道**——inproc `Transport::write` 的直接落点（满 `WouldBlock`、
 //!   写入成功唤醒接收方 loop、断连可观测）。
 //! - [`name_table`]：**进程内 `listen_addr` 名字表**（同进程重名 `ALREADY_EXISTS`，跨进程天然隔离，FR-3.6 / AC-81）。
+//!   **端点名**的跨进程唯一性走 [`crate::name_lock`]（架构 §6.4），与 `listen_addr` 是两套独立命名空间。
 //! - [`connect`]：listener 名字凭据与**双向连接配对**（出站 / 入站两半）。
 //!
 //! ## 范围

@@ -4,6 +4,9 @@
 //! - **黑盒**：只经 C 入口观测（返回码、`endpoint_count`、句柄值），不读门面内部状态。
 //! - **独立二进制 + 串行**：本文件是独立测试进程（与 `runtime_abi.rs` 不共享进程级标签池），
 //!   内部用 [`LOCK`] 串行「建 Runtime」用例，[`Guard`] 在 Drop（含断言 panic 路径）销毁 Runtime。
+//! - **端点名受进程级唯一锁约束**（`NameLock::global`，固定前缀）：本文件内靠 [`LOCK`] 串行 + `Guard`
+//!   销毁 Runtime（连带释放名字锁）避免同名撞车。今后新增 capi 测试目标时须用**不可复现的名字**，
+//!   否则会因进程级锁跨用例撞车而波动（`runtime_abi.rs` 不建端点，故现无冲突）。
 
 use std::ffi::c_char;
 use std::mem::size_of;
@@ -191,14 +194,43 @@ fn create_outbound_ok_and_count() {
 fn create_inproc_listener_then_duplicate_already_exists() {
     let _g = lock();
     let (rt, _rtg) = make_rt();
+    // 端点名与 listen_addr 是两套命名空间：两端点**名字不同**、**listen_addr 相同**，
+    // 以确保本用例验的是 inproc `listen_addr` 名字表（而非端点名跨进程锁）。
     let mut cfg = good_ep_cfg();
     with_name(&mut cfg, b"ep-listen");
     with_listen(&mut cfg, b"inproc", b"ep-inproc-x");
     let (_ep, rc) = create_ep(rt, &cfg);
     assert_eq!(rc, 0, "inproc 监听端点应建成功");
-    // 再建同名 inproc → AlreadyExists。
-    let (_ep2, rc2) = create_ep(rt, &cfg);
+    // 换端点名、同 listen_addr → inproc 名字表判重 → AlreadyExists。
+    let mut cfg2 = good_ep_cfg();
+    with_name(&mut cfg2, b"ep-listen-2");
+    with_listen(&mut cfg2, b"inproc", b"ep-inproc-x");
+    let (_ep2, rc2) = create_ep(rt, &cfg2);
     assert_eq!(rc2, ErrorCode::AlreadyExists as i32);
+}
+
+#[test]
+fn create_duplicate_endpoint_name_is_already_exists() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    // 纯出站、同名两次 → 端点名跨进程锁判重（同进程）→ AlreadyExists，且不注册。
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ep-dup-name");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    assert_ne!(ep, 0);
+    assert_eq!(unsafe { iocomm_endpoint_count(rt) }, 1);
+    let (_ep2, rc2) = create_ep(rt, &cfg);
+    assert_eq!(
+        rc2,
+        ErrorCode::AlreadyExists as i32,
+        "同名第二次 → ALREADY_EXISTS"
+    );
+    assert_eq!(
+        unsafe { iocomm_endpoint_count(rt) },
+        1,
+        "失败的第二次不占名额"
+    );
 }
 
 #[test]

@@ -371,15 +371,17 @@ int32_t iocomm_endpoint_create(iocomm_runtime_t rt,
                                const iocomm_endpoint_config* cfg,
                                iocomm_endpoint_t* out_ep,
                                iocomm_error* err);
-/* M1 实现状态（2026-12-09）：tcp_nodelay / overflow_policy 经枚举校验后接受忽略；
- * iface_index / listen_backlog 原样接受并直接丢弃、不校验；queue_limit 门面有字段但骨架期不校验、不保存。
- * 均未接线（队列 / 套接字参数未落地）。详见 c-abi.md §3.2.1。 */
+/* M1 实现状态（2026-12-09）：端点名跨进程唯一性锁已接线（架构 §6.4：Linux 抽象 socket / Windows 命名 mutex，
+ * macOS 退化为进程内）——本进程已持同名 → ALREADY_EXISTS、他进程持有 → CONFLICT，均不注册。
+ * tcp_nodelay / overflow_policy 经枚举校验后接受忽略；iface_index / listen_backlog 原样接受并直接丢弃、不校验；
+ * queue_limit 门面有字段但骨架期不校验、不保存。套接字 / 队列参数均未接线。详见 c-abi.md §3.2.1。 */
 
 /* 销毁本地端点：释放名字锁；入站成员连接优雅关闭；ep_owner==ep 的出站连接转为独立队列继续存活
  * （迁移后 ep_owner 归 0，N-97）；在途异步发送整组取消；订阅/监控者回收；其余消息丢弃。
  * 返回后句柄失效；重复调用 → STALE_HANDLE。任意线程可调用，但不含回调内（回调内 → WOULD_DEADLOCK）。
- * M1 实现状态（2026-12-09）：WOULD_DEADLOCK（回调内）当前不产生（无回调通路）；不级联关闭入站 / 出站连接，
- * 且名字锁释放、出站连接迁移、在途异步取消、DROPPED 记录等契约第 1–7 条均未落地。详见 c-abi.md §3.2.1。 */
+ * M1 实现状态（2026-12-09）：WOULD_DEADLOCK（回调内）当前不产生（无回调通路）；跨进程名字锁随端点析构释放
+ * （其他进程 / 本 Runtime 可随即注册同名）；但不级联关闭入站 / 出站连接，出站连接迁移、在途异步取消、
+ * DROPPED 记录等契约第 2–7 条均未落地。详见 c-abi.md §3.2.1。 */
 int32_t iocomm_endpoint_destroy(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                 iocomm_error* err);
 

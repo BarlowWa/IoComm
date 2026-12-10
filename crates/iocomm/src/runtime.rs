@@ -27,6 +27,8 @@
 //! `run_once` / `run_for` / `wakeup`、label 申请/释放、显式 `node_id`/`node_name`、`reconfigure`（骨架语义）、`destroy`、
 //! **端点对象句柄表**（`endpoint_create` / `endpoint_destroy` / `endpoint_count` / `endpoint_name`；
 //! `max_handles` 准入 AC-84、跨 Runtime 标签隔离 AC-129① —— Runtime 本身不占名额）、
+//! **端点名跨进程唯一性锁**（`endpoint_create` 经 `iocomm_transport::name_lock` 抢名：同进程任一 Runtime
+//! 已持同名 → `AlreadyExists`、他进程持有 → `Conflict`；架构 §6.4 / FR-1.4 / AC-89）、
 //! **inproc 建连 / 连接收发**（`connect` / `endpoint_accept` / `conn_subscribe` / `conn_send` / `conn_recv` /
 //! `conn_destroy`；AC-80/81/82/129①）、**端点发送扇出**（`endpoint_send` + 连接成员归属；AC-30）、
 //! **端点级拉取接收 + 入站路由冻结 + 无消费者即关**（`endpoint_recv` / `conn_count`；
@@ -38,10 +40,11 @@
 //! - **owned 模式 IO 线程**（AC-83）：`driver_mode == Owned` 在本骨架返回 [`ErrorCode::NotSupported`]。
 //! - **自动 `node_id` 文件派生**（AC-115）：`node_id == 0` 返回 `INVALID_ARGUMENT`（显式配置是唯一入口）。
 //! - **端点与连接的其余对象**：tcp/unix/pipe 传输（`connect` → `NOT_SUPPORTED`）、`endpoint_local_addr`、
-//!   `endpoint_lookup`/`get`/`name_state`（AC-89）、**订阅句柄体系**（`iocomm_subscription_t` + `iocomm_unsubscribe` +
-//!   父对象销毁级联失效，§6.4）——`endpoint_subscribe` 现返 `ErrorCode`、C 侧 `*out_sub` 写 0；
-//!   `conn_retain`/inbound 借用句柄/自动回收（§5.2）、`connect_async`、以及 conn/subscription/snapshot/monitor
-//!   其余对象——随各自子系统落地。
+//!   `endpoint_lookup`/`get`/`name_state`（查询 API；AC-89 的 `lookup=NOT_FOUND` / `name_state=HELD_BY_OTHER`
+//!   观测随其一并落地——**跨进程唯一性本身已由 `name_lock` 实现**，见上「已实现」）、**订阅句柄体系**
+//!   （`iocomm_subscription_t` + `iocomm_unsubscribe` + 父对象销毁级联失效，§6.4）——`endpoint_subscribe` 现返
+//!   `ErrorCode`、C 侧 `*out_sub` 写 0；`conn_retain`/inbound 借用句柄/自动回收（§5.2）、`connect_async`、以及
+//!   conn/subscription/snapshot/monitor 其余对象——随各自子系统落地。
 //! - **完整 AC-104（C 级）= PARTIAL**：本骨架交付的是**投递语义**（Rust `endpoint_subscribe` 回调收到 N 条 +
 //!   `conn_count`），可判 PASS；但 C 级「`iocomm_subscribe(ep)` 返回订阅句柄 + `iocomm_unsubscribe` 释放」随订阅句柄
 //!   体系推迟而**未交付**——故相对完整 AC-104 记 PARTIAL（与 AC-114 的 log_fn WARN 同口径，不把 PARTIAL 当 PASS）。
@@ -74,6 +77,7 @@ use iocomm_core::label::{self, LabelAllocator};
 use iocomm_transport::inproc::{
     self, Capacity, ChannelReceiver, ChannelSender, InprocListener, RecvOutcome, Waker,
 };
+use iocomm_transport::name_lock::NameLock;
 
 use crate::endpoint::{Endpoint, EndpointConfig, InprocEndpoint};
 use crate::inproc_route;
@@ -751,21 +755,30 @@ impl Runtime {
     /// `transport == "inproc"` 的监听端点会**注册进程内 `listen_addr` 名字与路由**（同进程重名 → `AlreadyExists`，
     /// AC-81），随后可被 `connect` 解析。所有判定在注册之前完成，失败不留半登记（§5.1c）。
     ///
+    /// **端点名跨进程唯一**（架构 §6.4 / FR-1.4 / AC-89）：经 [`NameLock::global`] 取得名字唯一性凭据
+    /// （同进程任一 Runtime 已持同名 → `AlreadyExists`；他进程持有 → `Conflict`），凭据随端点存活、Drop 即释放。
+    /// 所有失败路径（`ResourceExhausted` / inproc 名字或路由注册失败）都先释放名字锁再返回，保持「失败不留半登记」。
+    ///
     /// # Errors
     /// - `Closed`：`Stopped` 下（写操作）；
     /// - `InvalidArgument` / `NotSupported`：端点配置校验失败（见 [`Endpoint::from_config`]），
     ///   或 `publish_local` + `inproc`、inproc 名字非法；
-    /// - `AlreadyExists`：同进程已有同名 inproc `listen_addr`（AC-81）；
+    /// - `AlreadyExists`：**本进程**（含另一 Runtime）已持有同名端点名（FR-1.4），或同进程已有同名 inproc
+    ///   `listen_addr`（AC-81）；
+    /// - `Conflict`：端点名已被**他进程**占用（FR-1.4 / AC-89）；
     /// - `ResourceExhausted`：句柄表已达 `max_handles`。
     pub fn endpoint_create(&mut self, cfg: &EndpointConfig) -> Result<u64, ErrorCode> {
         if self.shared.state() == RuntimeState::Stopped {
             return Err(ErrorCode::Closed);
         }
         let ep = Endpoint::from_config(cfg)?;
+        // 端点名的跨进程唯一性（架构 §6.4）：在占句柄名额之前先抢名字锁，失败直接返回、不占名额。
+        // guard 在对象登记 + inproc 路由全部成功后才移入 Endpoint；任一步失败时随作用域 drop 释放名字。
+        let name_lock = NameLock::global().acquire(ep.name())?;
         // 监听规格（由 from_config 校验过四格组合；这里只看 inproc）。
         let listen = ep.listen().map(|l| (l.transport.clone(), l.addr.clone()));
 
-        // 先插入对象（占句柄名额；失败即返回，无副作用），再为 inproc 监听挂接名字/路由。
+        // 先插入对象（占句柄名额；`?` 早退时 `name_lock` 随作用域 drop 释放名字），再为 inproc 监听挂接名字/路由。
         let handle = self
             .ctx
             .objects
@@ -774,12 +787,17 @@ impl Runtime {
         if let Some((transport, addr)) = listen {
             if transport == crate::endpoint::TRANSPORT_INPROC {
                 if let Err(e) = self.attach_inproc(handle, &addr) {
-                    // 回滚已插入的对象，保持 §5.1c「失败不留半登记」。
+                    // 回滚已插入的对象，保持 §5.1c「失败不留半登记」；`name_lock` 随作用域 drop 释放名字。
                     // 有意忽略 remove 的 Result：句柄刚插入、此处以同 Kind 移除必成功。
                     let _ = self.ctx.objects.remove(handle, Kind::Endpoint);
                     return Err(e);
                 }
             }
+        }
+        // 全部登记成功：把名字锁凭据挂到端点对象上（随端点存活；端点析构即释放）。
+        // 不变量：handle 刚插入且为本端点，get_mut 必成功。
+        if let Ok(Object::Endpoint(ep)) = self.ctx.objects.get_mut(handle, Kind::Endpoint) {
+            ep.set_name_lock(name_lock);
         }
         Ok(handle)
     }
@@ -1537,17 +1555,19 @@ mod tests {
         c.max_handles = 1;
         let mut rt = make(c, leak_alloc()).unwrap();
         assert_eq!(rt.endpoint_count(), 0);
-        let ep = rt.endpoint_create(&ep_cfg("a")).expect("首个端点应成功");
+        let ep = rt
+            .endpoint_create(&ep_cfg(&uniq("a")))
+            .expect("首个端点应成功");
         assert_eq!(rt.endpoint_count(), 1);
         assert_eq!(
-            rt.endpoint_create(&ep_cfg("b")),
+            rt.endpoint_create(&ep_cfg(&uniq("b"))),
             Err(ErrorCode::ResourceExhausted),
             "第二个应 RESOURCE_EXHAUSTED"
         );
         // 销毁后释放名额，可再建。
         assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
         assert_eq!(rt.endpoint_count(), 0);
-        assert!(rt.endpoint_create(&ep_cfg("c")).is_ok());
+        assert!(rt.endpoint_create(&ep_cfg(&uniq("c"))).is_ok());
     }
 
     #[test]
@@ -1557,11 +1577,13 @@ mod tests {
         let mut ra = make(valid(), a).unwrap();
         let mut rb = make(valid(), a).unwrap();
         assert_ne!(ra.label(), rb.label());
-        let ep = ra.endpoint_create(&ep_cfg("a-ep")).unwrap(); // A 的 index=1
-                                                               // 关键：B 也建一个端点，使其 index=1 槽被占用（与 A 的句柄同 index、同代际、同种类）。
-                                                               // 这样把 A 的句柄传给 B 时，索引/代际/种类三项都命中，**标签是唯一能拦下它的守卫**——
-                                                               // 否则若 B 无同索引槽，`locate` 会先在 `slots.get()` 处返回，标签维度得不到检验（区分度缺口）。
-        let _b_ep = rb.endpoint_create(&ep_cfg("b-ep")).unwrap();
+        let a_name = uniq("a-ep");
+        let b_name = uniq("b-ep");
+        let ep = ra.endpoint_create(&ep_cfg(&a_name)).unwrap(); // A 的 index=1
+                                                                // 关键：B 也建一个端点，使其 index=1 槽被占用（与 A 的句柄同 index、同代际、同种类）。
+                                                                // 这样把 A 的句柄传给 B 时，索引/代际/种类三项都命中，**标签是唯一能拦下它的守卫**——
+                                                                // 否则若 B 无同索引槽，`locate` 会先在 `slots.get()` 处返回，标签维度得不到检验（区分度缺口）。
+        let _b_ep = rb.endpoint_create(&ep_cfg(&b_name)).unwrap();
         let b_before = rb.endpoint_count();
 
         // 在 B 上：销毁 / 取名对 A 的句柄都应 STALE_HANDLE（仅标签不符能触发），且 B 状态不变。
@@ -1574,16 +1596,17 @@ mod tests {
         );
 
         // 对照：同一句柄在 A 上正常工作；B 自己的句柄在 B 上也正常。
-        assert_eq!(ra.endpoint_name(ep), Ok("a-ep"));
-        assert_eq!(rb.endpoint_name(_b_ep), Ok("b-ep"));
+        assert_eq!(ra.endpoint_name(ep), Ok(a_name.as_str()));
+        assert_eq!(rb.endpoint_name(_b_ep), Ok(b_name.as_str()));
     }
 
     #[test]
     fn endpoint_lifecycle_and_errors() {
         let mut rt = make(valid(), leak_alloc()).unwrap();
         assert_eq!(rt.start(), ErrorCode::Ok);
-        let ep = rt.endpoint_create(&ep_cfg("ep")).unwrap();
-        assert_eq!(rt.endpoint_name(ep), Ok("ep"));
+        let nm = uniq("ep");
+        let ep = rt.endpoint_create(&ep_cfg(&nm)).unwrap();
+        assert_eq!(rt.endpoint_name(ep), Ok(nm.as_str()));
         // 销毁后旧句柄失效；重复销毁 → STALE_HANDLE。
         assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
         assert_eq!(rt.endpoint_name(ep), Err(ErrorCode::StaleHandle));
@@ -1597,11 +1620,29 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_create_duplicate_name_is_already_exists() {
+        // FR-1.4 / 架构 §6.4：**本进程**已持有同名端点 → AlreadyExists，不注册（第二个不占名额）。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let nm = uniq("dup-name");
+        let ep = rt.endpoint_create(&ep_cfg(&nm)).unwrap();
+        assert_eq!(rt.endpoint_count(), 1);
+        assert_eq!(
+            rt.endpoint_create(&ep_cfg(&nm)),
+            Err(ErrorCode::AlreadyExists),
+            "同名第二次 → AlreadyExists（不注册）"
+        );
+        assert_eq!(rt.endpoint_count(), 1, "失败的第二次不占名额");
+        // 销毁首个后名字锁随之释放 → 同名可重建。
+        assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
+        assert!(rt.endpoint_create(&ep_cfg(&nm)).is_ok(), "释放后可重建同名");
+    }
+
+    #[test]
     fn endpoint_create_closed_when_stopped() {
         let mut rt = make(valid(), leak_alloc()).unwrap();
         assert_eq!(rt.stop(0), ErrorCode::Ok);
         assert_eq!(
-            rt.endpoint_create(&ep_cfg("ep")),
+            rt.endpoint_create(&ep_cfg(&uniq("ep"))),
             Err(ErrorCode::Closed),
             "Stopped 下创建端点是写操作 → CLOSED"
         );
@@ -1664,9 +1705,12 @@ mod tests {
 
     /// 单 Runtime 自连（FR-3.5）：建 inproc 端点 `addr` + accept 回调 + 纯出站宿主端点，`connect` 自己的端点，
     /// 驱动直到 accept 回调交付入站连接。返回 `(outbound_conn, inbound_conn)`。
+    ///
+    /// 端点名用 [`uniq`] 唯一化：端点名受跨进程唯一性锁约束（架构 §6.4），并行测试共享固定名会在
+    /// `endpoint_create` 报 `AlreadyExists`。
     fn self_connected(rt: &mut Runtime, addr: &str) -> (u64, u64) {
-        let ep = rt.endpoint_create(&inproc_cfg("svc", addr)).unwrap();
-        let owner = rt.endpoint_create(&ep_cfg("owner")).unwrap();
+        let ep = rt.endpoint_create(&inproc_cfg(&uniq("svc"), addr)).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("owner"))).unwrap();
         let inbound = Arc::new(Mutex::new(None::<u64>));
         let inbound_cb = Arc::clone(&inbound);
         assert_eq!(
@@ -1687,7 +1731,7 @@ mod tests {
         // 纯出站端点（无监听地址）没有可交付的入站连接 → endpoint_accept 返 InvalidArgument
         // （c-abi §3.2.1:224，明写「无 INVALID_STATE」）。
         let mut rt = make(valid(), leak_alloc()).unwrap();
-        let out_only = rt.endpoint_create(&ep_cfg("accept-o-only")).unwrap();
+        let out_only = rt.endpoint_create(&ep_cfg(&uniq("accept-o-only"))).unwrap();
         assert_eq!(
             rt.endpoint_accept(out_only, |_l, _c, _p| {}),
             ErrorCode::InvalidArgument,
@@ -1699,15 +1743,20 @@ mod tests {
     fn ac81_duplicate_inproc_name_is_already_exists_then_reusable() {
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("dup");
-        let ep = rt.endpoint_create(&inproc_cfg("svc", &addr)).unwrap();
-        // 同名（不同端点名）→ AlreadyExists（AC-81）。
+        // 端点名与 listen_addr 是两套命名空间：两端点**名字不同**、**listen_addr 相同** → 由 inproc 名字表判重。
+        let ep = rt
+            .endpoint_create(&inproc_cfg(&uniq("svc"), &addr))
+            .unwrap();
+        // 同 listen_addr（不同端点名）→ AlreadyExists（AC-81）。
         assert_eq!(
-            rt.endpoint_create(&inproc_cfg("other", &addr)),
+            rt.endpoint_create(&inproc_cfg(&uniq("other"), &addr)),
             Err(ErrorCode::AlreadyExists)
         );
         // 销毁首个 → 同名可重建（名字随 InprocEndpoint 的 Drop 释放）。
         assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
-        assert!(rt.endpoint_create(&inproc_cfg("again", &addr)).is_ok());
+        assert!(rt
+            .endpoint_create(&inproc_cfg(&uniq("again"), &addr))
+            .is_ok());
     }
 
     #[test]
@@ -1730,15 +1779,17 @@ mod tests {
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("pub");
         let cfg = EndpointConfig {
-            name: "svc".to_string(),
+            name: uniq("svc"),
             listen_transport: Some("inproc".to_string()),
             listen_addr: Some(addr.clone()),
             publish_local: true,
             ..EndpointConfig::default()
         };
         assert_eq!(rt.endpoint_create(&cfg), Err(ErrorCode::InvalidArgument));
-        // 名字未被占用：随后同名合法创建应成功（违 §5.1c「失败不留半登记」）。
-        assert!(rt.endpoint_create(&inproc_cfg("svc2", &addr)).is_ok());
+        // 名字未被占用：随后合法创建应成功（违 §5.1c「失败不留半登记」）。端点名须与上面不同（跨进程名字锁）。
+        assert!(rt
+            .endpoint_create(&inproc_cfg(&uniq("svc2"), &addr))
+            .is_ok());
     }
 
     #[test]
@@ -1823,7 +1874,7 @@ mod tests {
     #[test]
     fn connect_errors() {
         let mut rt = make(valid(), leak_alloc()).unwrap();
-        let owner = rt.endpoint_create(&ep_cfg("owner")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("owner"))).unwrap();
         // 非 inproc → NotSupported。
         assert_eq!(
             rt.connect(owner, "tcp", "0.0.0.0:0", 0),
@@ -1876,7 +1927,9 @@ mod tests {
         let b_thread = thread::spawn(move || {
             let mut b = make(valid(), alloc).unwrap();
             let child_id = thread::current().id();
-            let ep = b.endpoint_create(&inproc_cfg("svc", &addr_b)).unwrap();
+            let ep = b
+                .endpoint_create(&inproc_cfg(&uniq("svc"), &addr_b))
+                .unwrap();
             let inbound = Arc::new(Mutex::new(None::<u64>));
             b.endpoint_accept(ep, {
                 let s = Arc::clone(&inbound);
@@ -1914,7 +1967,7 @@ mod tests {
         ready_rx.recv().unwrap(); // B 已注册 route
 
         // A：connect 必须先于 A 首次 run_once（否则 WouldDeadlock）。
-        let owner_a = a.endpoint_create(&ep_cfg("owner-a")).unwrap();
+        let owner_a = a.endpoint_create(&ep_cfg(&uniq("owner-a"))).unwrap();
         let out = a.connect(owner_a, "inproc", &addr, 0).unwrap();
         let a_got = Arc::new(Mutex::new(None::<(Vec<u8>, ThreadId)>));
         {
@@ -1983,9 +2036,9 @@ mod tests {
     /// 返回 `(B, owner1, owner2, out1, out2, in1, in2)`（out=出站连接，in=accept 交付的入站连接）。
     fn two_member_setup(rt: &mut Runtime) -> (u64, u64, u64, u64, u64, u64, u64) {
         let addr = uniq("fan");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
-        let owner1 = rt.endpoint_create(&ep_cfg("o1")).unwrap();
-        let owner2 = rt.endpoint_create(&ep_cfg("o2")).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
+        let owner1 = rt.endpoint_create(&ep_cfg(&uniq("o1"))).unwrap();
+        let owner2 = rt.endpoint_create(&ep_cfg(&uniq("o2"))).unwrap();
         let inbound = Arc::new(Mutex::new(Vec::<u64>::new()));
         {
             let s = Arc::clone(&inbound);
@@ -2040,8 +2093,10 @@ mod tests {
     #[test]
     fn ac30_no_receiver() {
         let mut rt = make(valid(), leak_alloc()).unwrap();
-        let empty_listen = rt.endpoint_create(&inproc_cfg("B", &uniq("nr"))).unwrap();
-        let empty_out = rt.endpoint_create(&ep_cfg("o")).unwrap();
+        let empty_listen = rt
+            .endpoint_create(&inproc_cfg(&uniq("B"), &uniq("nr")))
+            .unwrap();
+        let empty_out = rt.endpoint_create(&ep_cfg(&uniq("o"))).unwrap();
         assert_eq!(
             rt.endpoint_send(empty_listen, b"x", 0),
             Err(ErrorCode::NoReceiver)
@@ -2099,7 +2154,9 @@ mod tests {
     #[test]
     fn ac30_too_large_and_handle_priority() {
         let mut rt = make(valid(), leak_alloc()).unwrap();
-        let b = rt.endpoint_create(&inproc_cfg("B", &uniq("tl2"))).unwrap();
+        let b = rt
+            .endpoint_create(&inproc_cfg(&uniq("B"), &uniq("tl2")))
+            .unwrap();
         let big = vec![0u8; rt.tune().max_message_size as usize + 1];
         // 合法句柄 + 超长（空端点）→ TooLarge 先于 NoReceiver。
         assert_eq!(rt.endpoint_send(b, &big, 0), Err(ErrorCode::TooLarge));
@@ -2127,8 +2184,10 @@ mod tests {
     /// `owner.connect` 到它后，驱动一轮让 install 任务执行（触发 N-24 丢弃）。
     fn bare_listen(rt: &mut Runtime) -> (u64, u64, String) {
         let addr = uniq("bare");
-        let b = rt.endpoint_create(&inproc_cfg("bare", &addr)).unwrap();
-        let owner = rt.endpoint_create(&ep_cfg("o-bare")).unwrap();
+        let b = rt
+            .endpoint_create(&inproc_cfg(&uniq("bare"), &addr))
+            .unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-bare"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         // 驱动直至安装任务执行（对端已断则 conn_send 得 Disconnected）。
         drive_until_rt(rt, |rt| {
@@ -2142,8 +2201,8 @@ mod tests {
         // AC-104 拉取侧：B 先启用端点级接收 → 客户端 connect 发 3 条 → endpoint_recv(B) 逐条取回、保序；conn_count(B)==1。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("erx");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
-        let owner = rt.endpoint_create(&ep_cfg("o-erx")).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-erx"))).unwrap();
         // 首次调用即启用（返回 None：尚无成员）；再调用幂等。
         assert_eq!(rt.endpoint_recv(b), Ok(None), "启用时无成员");
         assert_eq!(rt.endpoint_recv(b), Ok(None), "重复调用幂等、不报错");
@@ -2194,9 +2253,9 @@ mod tests {
         // N-38 / AC-118：端点级接收启用后交付的入站成员，conn_recv / conn_subscribe 返 INVALID_STATE。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("hold");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         assert_eq!(rt.endpoint_recv(b), Ok(None)); // 先启用
-        let owner = rt.endpoint_create(&ep_cfg("o-hold")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-hold"))).unwrap();
         // accept 用于**取到入站会话句柄**（观测交付）；正交（N-37），不影响路由。
         let inbound = Arc::new(Mutex::new(None::<u64>));
         {
@@ -2229,7 +2288,7 @@ mod tests {
         let mut a = make(valid(), alloc).unwrap();
         let mut b = make(valid(), alloc).unwrap();
         let addr = uniq("frz");
-        let bep = b.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let bep = b.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         // B 挂 accept 让首条连接**有消费者、存活**（否则 N-24 在交付时即丢弃）。
         let inbound = Arc::new(Mutex::new(Vec::<u64>::new()));
         {
@@ -2237,7 +2296,7 @@ mod tests {
             b.endpoint_accept(bep, move |_l, c, _p| s.lock().unwrap().push(c));
         }
         // 连接①：B 尚未启用端点级接收 → 交付时冻结到连接队列。
-        let o1 = a.endpoint_create(&ep_cfg("o-frz1")).unwrap();
+        let o1 = a.endpoint_create(&ep_cfg(&uniq("o-frz1"))).unwrap();
         let out1 = a.connect(o1, "inproc", &addr, 0).unwrap();
         drive_until(&mut b, || inbound.lock().unwrap().len() == 1);
         let in1 = inbound.lock().unwrap()[0];
@@ -2251,7 +2310,7 @@ mod tests {
             "旧连接路由冻结到连接队列"
         );
         // 连接②：B 已启用 → 新交付成员路由到端点。
-        let o2 = a.endpoint_create(&ep_cfg("o-frz2")).unwrap();
+        let o2 = a.endpoint_create(&ep_cfg(&uniq("o-frz2"))).unwrap();
         let out2 = a.connect(o2, "inproc", &addr, 0).unwrap();
         drive_until(&mut b, || inbound.lock().unwrap().len() == 2);
         let in2 = inbound.lock().unwrap()[1];
@@ -2286,7 +2345,7 @@ mod tests {
         // N-37：端点同时注册 accept 且启用端点级接收 → accept 仍触发一次，消息仍可由端点拉取。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("orth");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         assert_eq!(rt.endpoint_recv(b), Ok(None)); // 先启用
         let accepts = Arc::new(AtomicUsize::new(0));
         {
@@ -2295,7 +2354,7 @@ mod tests {
                 s.fetch_add(1, Ordering::SeqCst);
             });
         }
-        let owner = rt.endpoint_create(&ep_cfg("o-orth")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-orth"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         drive_until(&mut rt, || accepts.load(Ordering::SeqCst) == 1);
         out_send(&mut rt, out, b"hi");
@@ -2309,8 +2368,8 @@ mod tests {
         // §3.2.1 :210：endpoint_recv / conn_recv 属只读白名单（Stopped 不返 CLOSED）；conn_subscribe Stopped→CLOSED。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("stop");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
-        let owner = rt.endpoint_create(&ep_cfg("o-stop")).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-stop"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         assert_eq!(rt.stop(0), ErrorCode::Ok);
         // 只读白名单：不返回 Closed。
@@ -2331,7 +2390,9 @@ mod tests {
     fn endpoint_recv_and_conn_count_negative_and_idempotent() {
         // 负向：无效句柄 → StaleHandle；幂等：重复启用不报错、conn_count 对空端点 == 0。
         let mut rt = make(valid(), leak_alloc()).unwrap();
-        let b = rt.endpoint_create(&inproc_cfg("B", &uniq("neg"))).unwrap();
+        let b = rt
+            .endpoint_create(&inproc_cfg(&uniq("B"), &uniq("neg")))
+            .unwrap();
         assert_eq!(rt.endpoint_recv(0xDEAD_BEEF), Err(ErrorCode::StaleHandle));
         assert_eq!(rt.conn_count(0xDEAD_BEEF), Err(ErrorCode::StaleHandle));
         assert_eq!(rt.conn_count(b), Ok(0));
@@ -2374,7 +2435,7 @@ mod tests {
         // AC-104 推送侧：B 只 endpoint_subscribe（无 accept）→ connect → 3 条 → on_msg 收到 3 条、保序、conn_count==1。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("psub");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
             let g = Arc::clone(&got);
@@ -2383,7 +2444,7 @@ mod tests {
                 ErrorCode::Ok
             );
         }
-        let owner = rt.endpoint_create(&ep_cfg("o-psub")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-psub"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         drive_until_rt(&mut rt, |rt| rt.conn_count(b) == Ok(1));
         for m in [&b"m0"[..], b"m1", b"m2"] {
@@ -2403,7 +2464,9 @@ mod tests {
         // §6.4 双向互斥：先 recv 再 subscribe → InvalidState；先 subscribe 再 recv → InvalidState。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         // ① 先拉取后推送。
-        let b = rt.endpoint_create(&inproc_cfg("B", &uniq("mx-a"))).unwrap();
+        let b = rt
+            .endpoint_create(&inproc_cfg(&uniq("B"), &uniq("mx-a")))
+            .unwrap();
         assert_eq!(rt.endpoint_recv(b), Ok(None), "先启用拉取");
         assert_eq!(
             rt.endpoint_subscribe(b, |_m| {}),
@@ -2411,7 +2474,9 @@ mod tests {
             "先 recv 再 subscribe → InvalidState"
         );
         // ② 先推送后拉取。
-        let c = rt.endpoint_create(&inproc_cfg("C", &uniq("mx-b"))).unwrap();
+        let c = rt
+            .endpoint_create(&inproc_cfg(&uniq("C"), &uniq("mx-b")))
+            .unwrap();
         assert_eq!(
             rt.endpoint_subscribe(c, |_m| {}),
             ErrorCode::Ok,
@@ -2431,7 +2496,7 @@ mod tests {
         // N-38：订阅 + accept（取入站句柄）→ 对入站成员 conn_recv/conn_subscribe 均 InvalidState，on_msg 仍收消息。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("phold");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
             let g = Arc::clone(&got);
@@ -2445,7 +2510,7 @@ mod tests {
             let s = Arc::clone(&inbound);
             rt.endpoint_accept(b, move |_l, c, _p| *s.lock().unwrap() = Some(c));
         }
-        let owner = rt.endpoint_create(&ep_cfg("o-phold")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-phold"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         drive_until(&mut rt, || inbound.lock().unwrap().is_some());
         let inp = inbound.lock().unwrap().unwrap();
@@ -2475,7 +2540,7 @@ mod tests {
         // 多成员推送：两条入站连接各发一条 → on_msg 收到 2 条（集合比较，不断言跨成员序）。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("pmulti");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
             let g = Arc::clone(&got);
@@ -2484,8 +2549,8 @@ mod tests {
                 ErrorCode::Ok
             );
         }
-        let owner1 = rt.endpoint_create(&ep_cfg("o-m1")).unwrap();
-        let owner2 = rt.endpoint_create(&ep_cfg("o-m2")).unwrap();
+        let owner1 = rt.endpoint_create(&ep_cfg(&uniq("o-m1"))).unwrap();
+        let owner2 = rt.endpoint_create(&ep_cfg(&uniq("o-m2"))).unwrap();
         let out1 = rt.connect(owner1, "inproc", &addr, 0).unwrap();
         let out2 = rt.connect(owner2, "inproc", &addr, 0).unwrap();
         drive_until_rt(&mut rt, |rt| rt.conn_count(b) == Ok(2));
@@ -2507,7 +2572,7 @@ mod tests {
         // N-37：订阅 + accept 共存 → accept 触发一次、on_msg 同时收到消息、conn_count(B)==1。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("porth");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
             let g = Arc::clone(&got);
@@ -2523,7 +2588,7 @@ mod tests {
                 s.fetch_add(1, Ordering::SeqCst);
             });
         }
-        let owner = rt.endpoint_create(&ep_cfg("o-porth")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-porth"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         drive_until(&mut rt, || accepts.load(Ordering::SeqCst) == 1);
         out_send(&mut rt, out, b"z");
@@ -2543,7 +2608,7 @@ mod tests {
         // （覆盖 install_inbound 内联 drain_recv 的交付路径，非仅默认 waker 路径）。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("pfirst");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
             let g = Arc::clone(&got);
@@ -2552,7 +2617,7 @@ mod tests {
                 ErrorCode::Ok
             );
         }
-        let owner = rt.endpoint_create(&ep_cfg("o-pfirst")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-pfirst"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         // 等安装完成（成员登记）后立刻发一条（此时端点已订阅）。
         drive_until_rt(&mut rt, |rt| rt.conn_count(b) == Ok(1));
@@ -2565,7 +2630,7 @@ mod tests {
     fn subscribe_outbound_only_endpoint_is_invalid_argument() {
         // 纯出站端点（无监听地址）无可接管入站连接 → endpoint_subscribe 返 InvalidArgument（c-abi :225）。
         let mut rt = make(valid(), leak_alloc()).unwrap();
-        let out_only = rt.endpoint_create(&ep_cfg("o-only")).unwrap();
+        let out_only = rt.endpoint_create(&ep_cfg(&uniq("o-only"))).unwrap();
         assert_eq!(
             rt.endpoint_subscribe(out_only, |_m| {}),
             ErrorCode::InvalidArgument,
@@ -2579,7 +2644,7 @@ mod tests {
             "失败后重试仍 InvalidArgument（无半登记）"
         );
         let listen = rt
-            .endpoint_create(&inproc_cfg("L", &uniq("ponly")))
+            .endpoint_create(&inproc_cfg(&uniq("L"), &uniq("ponly")))
             .unwrap();
         assert_eq!(rt.endpoint_subscribe(listen, |_m| {}), ErrorCode::Ok);
     }
@@ -2589,7 +2654,7 @@ mod tests {
         // 负向：无效句柄 → StaleHandle；Stopped → Closed；重订阅替换（仅新回调收后续消息）。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("pneg");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         assert_eq!(
             rt.endpoint_subscribe(0xDEAD_BEEF, |_m| {}),
             ErrorCode::StaleHandle
@@ -2597,7 +2662,7 @@ mod tests {
         assert_eq!(rt.endpoint_subscribe(b, |_m| {}), ErrorCode::Ok);
         // Stopped → Closed（subscribe 属写封闭列举）。
         let b2 = rt
-            .endpoint_create(&inproc_cfg("B2", &uniq("pneg2")))
+            .endpoint_create(&inproc_cfg(&uniq("B2"), &uniq("pneg2")))
             .unwrap();
         assert_eq!(rt.stop(0), ErrorCode::Ok);
         assert_eq!(
@@ -2612,7 +2677,7 @@ mod tests {
         // 重订阅替换：连续订阅两次（不同回调）→ 仅新回调收后续消息（旧回调不再触发）。
         let mut rt = make(valid(), leak_alloc()).unwrap();
         let addr = uniq("presub");
-        let b = rt.endpoint_create(&inproc_cfg("B", &addr)).unwrap();
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
         let old = Arc::new(Mutex::new(0usize));
         let new = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
@@ -2630,7 +2695,7 @@ mod tests {
                 ErrorCode::Ok
             );
         }
-        let owner = rt.endpoint_create(&ep_cfg("o-presub")).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("o-presub"))).unwrap();
         let out = rt.connect(owner, "inproc", &addr, 0).unwrap();
         drive_until_rt(&mut rt, |rt| rt.conn_count(b) == Ok(1));
         out_send(&mut rt, out, b"x");

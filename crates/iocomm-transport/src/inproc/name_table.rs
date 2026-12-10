@@ -5,8 +5,9 @@
 //!
 //! - **同进程重名 → `ALREADY_EXISTS`**（FR-3.6）；本表不做跨进程隔离——跨进程天然隔离（两个进程用同一
 //!   名字互不相通），由「本表是进程内单例」这一事实保证。
-//! - **端点名（`endpoint_config.name`）不在此表**：它参与跨进程名字锁（架构 §6.4，AC-89），属后续增量。
-//!   两者混用会让「端点名跨进程唯一」与「listen_addr 进程内唯一」两套语义纠缠。
+//! - **端点名（`endpoint_config.name`）不在此表**：它参与跨进程名字锁（架构 §6.4，AC-89），由
+//!   [`crate::name_lock`] 实现（[`NameLock`](crate::name_lock::NameLock)）。两者混用会让「端点名跨进程唯一」
+//!   与「listen_addr 进程内唯一」两套语义纠缠。
 //! - **仅 inproc 端点参与**：`"inproc"` 传输 + 非空 `listen_addr` 才注册。tcp / unix / pipe 的监听地址
 //!   由操作系统绑定判重，不经本表。
 //!

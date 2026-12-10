@@ -18,12 +18,15 @@
 //! - **tcp / unix / pipe 的真正 bind 监听**：仅做参数校验并登记对象，不打开 socket / 不监听（随各自 `Transport` 落地）。
 //! - **`listen_addr` 的 per-transport 格式校验**（tcp / unix / pipe）：地址格式随 transport 而变，推迟到 bind 时。
 //!   本骨架：合法传输名即接受地址（inproc 名字由 `connect` 时校验），非法传输名 → `NOT_SUPPORTED`。
-//! - **同进程同名端点 `ALREADY_EXISTS` / 跨进程 `CONFLICT`**（AC-89）：需要跨进程名字锁，推迟。
+//! - **同进程同名端点 `ALREADY_EXISTS` / 跨进程 `CONFLICT`**（AC-89）：由 `iocomm_transport::name_lock`
+//!   跨进程锁在 [`crate::runtime::Runtime::endpoint_create`] 内经
+//!   [`NameLockGuard`](iocomm_transport::name_lock::NameLockGuard) 实现（每个端点持其唯一性凭据）。
 //! - **端点级队列参数接线**（`queue_limit` / `queue_budget_bytes`）：`queue_budget_bytes` 现仅做范围校验、
 //!   校验后丢弃；`queue_limit` 完全不使用。二者所需队列子系统未落地，暂为占位字段。
 
 use iocomm_core::error::ErrorCode;
 use iocomm_transport::inproc::InprocListener;
+use iocomm_transport::name_lock::NameLockGuard;
 
 use crate::inproc_route::RouteGuard;
 
@@ -76,6 +79,9 @@ pub struct Endpoint {
     name: String,
     listen: Option<ListenSpec>,
     inproc: Option<InprocEndpoint>,
+    /// 端点名的跨进程唯一性凭据（架构 §6.4 / FR-1.4）；随端点存活、Drop 即释放名字锁。由
+    /// [`crate::runtime::Runtime::endpoint_create`] 在对象登记成功后挂接。
+    name_lock: Option<NameLockGuard>,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -84,6 +90,7 @@ impl std::fmt::Debug for Endpoint {
             .field("name", &self.name)
             .field("listen", &self.listen)
             .field("inproc", &self.inproc)
+            .field("has_name_lock", &self.name_lock.is_some())
             .finish()
     }
 }
@@ -112,6 +119,12 @@ impl Endpoint {
     /// 挂接 inproc 运行时状态（由 `Runtime::endpoint_create` 在名字/路由注册成功后调用）。
     pub(crate) fn set_inproc(&mut self, ip: InprocEndpoint) {
         self.inproc = Some(ip);
+    }
+
+    /// 挂接端点名的跨进程唯一性凭据（由 `Runtime::endpoint_create` 在对象登记成功后调用）。
+    /// 凭据随 `Endpoint` 存活，`Endpoint` 析构即释放名字锁。
+    pub(crate) fn set_name_lock(&mut self, guard: NameLockGuard) {
+        self.name_lock = Some(guard);
     }
 }
 
@@ -237,6 +250,7 @@ impl Endpoint {
             name: cfg.name.clone(),
             listen,
             inproc: None,
+            name_lock: None,
         })
     }
 }
