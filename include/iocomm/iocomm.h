@@ -385,21 +385,24 @@ int32_t iocomm_endpoint_create(iocomm_runtime_t rt,
 int32_t iocomm_endpoint_destroy(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                 iocomm_error* err);
 
-/* 按名字查询本地端点。 */
+/* 按名字查询本地端点。M1 实现状态（2026-12-10）：已接线；未找到 → NOT_FOUND，名字格式非法 → INVALID_ARGUMENT。 */
 int32_t iocomm_endpoint_lookup(iocomm_runtime_t rt,
                                const char* name, uint64_t name_len,
                                iocomm_endpoint_t* out_ep, iocomm_error* err);
 
 /* 枚举本地端点。
  * endpoint_count 无错误通道（AC-95 豁免）：rt 无效时返回 0，与「没有端点」不可区分——
- * 需要区分时改用带 err 的 endpoint_get 探测。 */
+ * 需要区分时改用带 err 的 endpoint_get 探测。
+ * endpoint_get 的 index 0 基，按句柄表槽位下标升序取第 index 个存活端点；越界 → NOT_FOUND。
+ * M1 实现状态（2026-12-10）：lookup / get 已接线。 */
 uint32_t iocomm_endpoint_count(iocomm_runtime_t rt);
 int32_t  iocomm_endpoint_get(iocomm_runtime_t rt, uint32_t index,
                              iocomm_endpoint_t* out_ep, iocomm_error* err);
 
 /* 唯一性三态（FR-1.5）：仅用于注册前探测与诊断——create() 的返回值才是权威。
  * 返回值为 iocomm_name_state（0/1/2）；错误时返回 0 并经 err 报告，调用方必须先检查 err。
- * err 传 NULL 时无法区分错误与 NAME_FREE。 */
+ * 成功路径也写 err.code = ICOMM_OK（N-89：0=FREE 与错误同形，须查 err 区分）。
+ * err 传 NULL 时无法区分错误与 NAME_FREE。M1 实现状态（2026-12-10）：已接线；Stopped 下可用。 */
 typedef enum iocomm_name_state {
     ICOMM_NAME_FREE           = 0,
     ICOMM_NAME_HELD_BY_SELF   = 1,

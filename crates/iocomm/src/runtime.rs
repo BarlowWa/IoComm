@@ -78,8 +78,9 @@ use iocomm_transport::inproc::{
     self, Capacity, ChannelReceiver, ChannelSender, InprocListener, RecvOutcome, Waker,
 };
 use iocomm_transport::name_lock::NameLock;
+pub use iocomm_transport::name_lock::NameState;
 
-use crate::endpoint::{Endpoint, EndpointConfig, InprocEndpoint};
+use crate::endpoint::{validate_endpoint_name, Endpoint, EndpointConfig, InprocEndpoint};
 use crate::inproc_route;
 
 /// 端点级推送接收回调（`endpoint_subscribe` 安装）：在端点所属 Runtime 的 loop 线程上逐条投递入站成员消息。
@@ -1236,6 +1237,57 @@ impl Runtime {
         }
     }
 
+    /// 按名字查询本地端点句柄（FR-1.3 / C ABI `endpoint_lookup`）。
+    ///
+    /// **只查本 Runtime 的端点表**（远端可寻址身份按名精确匹配）；名字格式非法 → `InvalidArgument`
+    /// （与「查无此名」是两类事）；未找到 → `NotFound`。只读、与 Runtime 状态无关（Stopped 下可用）。
+    ///
+    /// # Errors
+    /// `InvalidArgument`：名字格式非法（空 / 超 255 B / 含 NUL / 空 `/` 段）；`NotFound`：本 Runtime 无此名端点。
+    pub fn endpoint_lookup(&self, name: &str) -> Result<u64, ErrorCode> {
+        validate_endpoint_name(name)?;
+        for h in self.ctx.objects.handles_of(Kind::Endpoint) {
+            if let Ok(Object::Endpoint(ep)) = self.ctx.objects.get(h, Kind::Endpoint) {
+                if ep.name() == name {
+                    return Ok(h);
+                }
+            }
+        }
+        Err(ErrorCode::NotFound)
+    }
+
+    /// 按序号枚举本地端点句柄（FR-1.3 / C ABI `endpoint_get`）。
+    ///
+    /// `index` **0 基**，按句柄表**槽位下标升序**（跳过空槽）取第 `index` 个存活端点；越界 → `NotFound`。
+    /// 只读、与 Runtime 状态无关（Stopped 下可用）。
+    ///
+    /// # Errors
+    /// `NotFound`：`index` ≥ 存活端点数（越界）。
+    pub fn endpoint_get(&self, index: u32) -> Result<u64, ErrorCode> {
+        self.ctx
+            .objects
+            .handles_of(Kind::Endpoint)
+            .nth(index as usize)
+            .ok_or(ErrorCode::NotFound)
+    }
+
+    /// 三态查询端点名占用情况（空闲 / 本进程持有 / 他进程持有；FR-1.5 / C ABI `endpoint_name_state`）。
+    ///
+    /// 经进程级 [`NameLock::global`] 探测：本地表（覆盖本进程**全部 Runtime**）命中 → `HeldBySelf`；
+    /// 否则非破坏性探 OS 命名对象 → `HeldByOther` / `Free`。名字格式非法 → `InvalidArgument`。
+    /// **仅用于注册前探测与诊断**——`create` 的返回值才是权威（架构 §6.4，probe→create 间有 TOCTOU）。
+    /// 只读、与 Runtime 状态无关（Stopped 下可用）。
+    ///
+    /// **`&self` 不使用运行时句柄**——该查询只关心名字的跨进程占用，与具体 Runtime 的端点表无关。
+    ///
+    /// # Errors
+    /// `InvalidArgument`：名字格式非法；`Internal`：OS 探测本身确证失败（Linux 非 `AddrInUse` 的 bind 失败）；
+    /// 无法确证「不存在」的情形（如 Windows 访问被拒）按安全侧保守判 `HeldByOther`、不报错。
+    pub fn endpoint_name_state(&self, name: &str) -> Result<NameState, ErrorCode> {
+        validate_endpoint_name(name)?;
+        NameLock::global().probe(name)
+    }
+
     /// 驱动一轮 loop（manual；首次调用记录 loop 线程）。语义对齐 C ABI `run_once`：
     /// 有工作（含纯唤醒）→ `OK`；纯空闲 → `TIMEOUT`（正常事件）；poll 故障 → `INTERNAL`。
     /// 不限状态（`Created` / `Running` / `Stopped` 均可，N-110）。
@@ -1645,6 +1697,66 @@ mod tests {
             rt.endpoint_create(&ep_cfg(&uniq("ep"))),
             Err(ErrorCode::Closed),
             "Stopped 下创建端点是写操作 → CLOSED"
+        );
+    }
+
+    #[test]
+    fn endpoint_lookup_hit_then_not_found_and_invalid() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let nm = uniq("lk");
+        let ep = rt.endpoint_create(&ep_cfg(&nm)).unwrap();
+        // 命中 → 同一句柄。
+        assert_eq!(rt.endpoint_lookup(&nm), Ok(ep));
+        // 未建名 → NotFound。
+        let other = uniq("lk-miss");
+        assert_eq!(rt.endpoint_lookup(&other), Err(ErrorCode::NotFound));
+        // 非法名 → InvalidArgument（非 NotFound）。
+        assert_eq!(rt.endpoint_lookup(""), Err(ErrorCode::InvalidArgument));
+        assert_eq!(rt.endpoint_lookup("a//b"), Err(ErrorCode::InvalidArgument));
+        // 销毁后查不到。
+        assert_eq!(rt.endpoint_destroy(ep), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_lookup(&nm), Err(ErrorCode::NotFound));
+    }
+
+    #[test]
+    fn endpoint_get_enumeration_zero_based_and_bounds() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let n1 = uniq("get1");
+        let n2 = uniq("get2");
+        let e1 = rt.endpoint_create(&ep_cfg(&n1)).unwrap();
+        let e2 = rt.endpoint_create(&ep_cfg(&n2)).unwrap();
+        // 0 基按槽位升序：get(0) 先建、get(1) 后建。
+        assert_eq!(rt.endpoint_get(0), Ok(e1));
+        assert_eq!(rt.endpoint_get(1), Ok(e2));
+        // 越界 → NotFound（2 个端点时 get(2) 越界）。
+        assert_eq!(rt.endpoint_get(2), Err(ErrorCode::NotFound));
+        // 销毁首个后：get(0) 现为 e2、get(1) 越界。
+        assert_eq!(rt.endpoint_destroy(e1), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_get(0), Ok(e2));
+        assert_eq!(rt.endpoint_get(1), Err(ErrorCode::NotFound));
+    }
+
+    #[test]
+    fn endpoint_name_state_self_free_other_and_another_runtime() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        // 未用名 → Free。
+        let free = uniq("state-free");
+        assert_eq!(rt.endpoint_name_state(&free), Ok(NameState::Free));
+        // 本 Runtime 建端点 → HeldBySelf。
+        let nm = uniq("state");
+        let _ep = rt.endpoint_create(&ep_cfg(&nm)).unwrap();
+        assert_eq!(rt.endpoint_name_state(&nm), Ok(NameState::HeldBySelf));
+        // 非法名 → InvalidArgument。
+        assert_eq!(rt.endpoint_name_state(""), Err(ErrorCode::InvalidArgument));
+        // 另一 Runtime 持名 → 仍是 HeldBySelf（NameLock::global 本地表覆盖本进程全部 Runtime），
+        // 而非 HeldByOther（后者只表示他进程）。
+        let mut rt_b = make(valid(), leak_alloc()).unwrap();
+        let nm_b = uniq("state-b");
+        let _ep_b = rt_b.endpoint_create(&ep_cfg(&nm_b)).unwrap();
+        assert_eq!(
+            rt.endpoint_name_state(&nm_b),
+            Ok(NameState::HeldBySelf),
+            "另一 Runtime 持名属本进程 → HeldBySelf，非 HeldByOther"
         );
     }
 

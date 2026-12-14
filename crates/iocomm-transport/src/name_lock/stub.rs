@@ -6,6 +6,8 @@
 
 use iocomm_core::error::ErrorCode;
 
+use super::NameState;
+
 /// 占位锁：无 OS 级占名；跨进程唯一性不在本平台成立。
 #[derive(Debug)]
 pub(crate) struct OsLock;
@@ -15,4 +17,10 @@ impl OsLock {
     pub(crate) fn try_acquire(_name: &str) -> Result<Self, ErrorCode> {
         Ok(Self)
     }
+}
+
+/// 本平台无跨进程命名对象：OS 层恒无他进程占用 → 恒 [`NameState::Free`]。
+/// （本进程持名已由父模块本地表先行判定为 [`NameState::HeldBySelf`]。）
+pub(crate) fn probe(_name: &str) -> Result<NameState, ErrorCode> {
+    Ok(NameState::Free)
 }

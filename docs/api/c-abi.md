@@ -212,13 +212,13 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free。
 | `iocomm_runtime_reconfigure` | `STALE_HANDLE`、`INVALID_ARGUMENT`（含 `max_message_size` 非 0 时越出 56 B–**1 GiB**、`queue_budget_bytes` / `queue_total_bytes` 非 0 时 < 1 KiB）、`CLOSED`（Stopped 后）、`INTERNAL`。**M1 实现状态（2026-12-09）**：门面仅接线 5 字段（`send/recv_queue_max` / `max_message_size` / `queue_budget_bytes` / `queue_total_bytes`）；`overflow_policy` / `tcp_nodelay` 经枚举校验后**接受忽略**，其余字段（心跳两字段 / `iface_index` / discovery 两字段 / `listen_backlog`）原样**接受并直接丢弃、不校验**（均未接线）；经 loop-plane 互斥**同步串行**执行（契约措辞「异步投递（架构 §3.3）」在本骨架实现中为同步串行），非 loop 线程调用可能阻塞至当前 `run_once` 结束 |
 | `iocomm_runtime_node_id` | `STALE_HANDLE`、`INVALID_ARGUMENT`（`out_node_id` 为 NULL，按 §3.2 通用出参规则）、`INTERNAL`。**无 `CLOSED`**——它是只读查询，Stopped 下照常可用（2026-11-18，N-57；与状态机的只读白名单一致） |
 | `iocomm_runtime_node_name` | `STALE_HANDLE`、`INVALID_ARGUMENT`（`buf` / `out_len` 为 NULL）、`RESOURCE_EXHAUSTED`（缓冲不足，`out_len` 给所需长度）、`INTERNAL` |
-| `iocomm_endpoint_create` | `STALE_HANDLE`、`INVALID_ARGUMENT`（含 **`queue_budget_bytes` 非 0 且 < 1 KiB**）、`ALREADY_EXISTS`（**本进程**已持有同名端点——含另一 Runtime，FR-1.4；或同进程已有同名 inproc `listen_addr`，AC-81 / §5.1b）、`CONFLICT`（端点名已被**他进程**占用，FR-1.4）、`RESOURCE_EXHAUSTED`、`NOT_SUPPORTED`（未知 transport / 平台不支持）、`INTERNAL`。**M1 实现状态（2026-12-09）**：**端点名跨进程唯一性锁已接线**（架构 §6.4：Linux 抽象命名空间 socket / Windows 命名 mutex，macOS 退化为进程内、跨进程不成立）——同进程重名 `ALREADY_EXISTS`、他进程重名 `CONFLICT`，两者均不注册；`endpoint_lookup` / `endpoint_get` / `endpoint_name_state` 仍后置（查询 API 未实现）。`tcp_nodelay` / `overflow_policy` 经枚举校验后**接受忽略**；`iface_index` / `listen_backlog` 原样**接受并直接丢弃、不校验**；`queue_limit` 门面 `EndpointConfig` 有该字段但骨架期不校验、不保存。套接字 / 队列参数均未接线 |
+| `iocomm_endpoint_create` | `STALE_HANDLE`、`INVALID_ARGUMENT`（含 **`queue_budget_bytes` 非 0 且 < 1 KiB**）、`ALREADY_EXISTS`（**本进程**已持有同名端点——含另一 Runtime，FR-1.4；或同进程已有同名 inproc `listen_addr`，AC-81 / §5.1b）、`CONFLICT`（端点名已被**他进程**占用，FR-1.4）、`RESOURCE_EXHAUSTED`、`NOT_SUPPORTED`（未知 transport / 平台不支持）、`INTERNAL`。**M1 实现状态（2026-12-10）**：**端点名跨进程唯一性锁已接线**（架构 §6.4：Linux 抽象命名空间 socket / Windows 命名 mutex，macOS 退化为进程内、跨进程不成立）——同进程重名 `ALREADY_EXISTS`、他进程重名 `CONFLICT`，两者均不注册；**查询 API `endpoint_lookup` / `endpoint_get` / `endpoint_name_state` 已接线**（见对应行）。`tcp_nodelay` / `overflow_policy` 经枚举校验后**接受忽略**；`iface_index` / `listen_backlog` 原样**接受并直接丢弃、不校验**；`queue_limit` 门面 `EndpointConfig` 有该字段但骨架期不校验、不保存。套接字 / 队列参数均未接线 |
 | `iocomm_endpoint_destroy` / `iocomm_conn_destroy` / `iocomm_conn_abort` | `STALE_HANDLE`、`WOULD_DEADLOCK`（**两种情况**：① 回调内调 **`iocomm_endpoint_destroy`**——`@forbid` 无条件禁止，`@special` 无对应例外；② 回调内销毁**非本回调交付的**连接 / 订阅。销毁**本回调交付的**连接是 `@special` 允许的，不返回此码。见 §6.4 回调规则）、`INTERNAL`。**M1 实现状态（2026-12-09）**：`iocomm_endpoint_destroy` 的 `WOULD_DEADLOCK` **当前不产生**（无回调通路，临时缺口）；**跨进程名字锁（契约第 1 条）已随端点析构释放**（`Endpoint` 持有的名字锁凭据 Drop），其他进程/本 Runtime 可随即注册同名端点；但本实现**不级联关闭**入站成员 / 出站连接，契约第 2–7 条（入站/出站级联关闭、出站连接迁移为独立队列、在途异步发送整组取消、`DROPPED(PEER_GONE)` 记录等）**均未落地**（仅摘对象、清关联表并释放名字锁，其余门面推迟） |
 | `iocomm_runtime_wakeup` | **无错误通道**（AC-95 豁免）；返回值为错误码，无 `err` 出参 |
-| `iocomm_endpoint_lookup` / `iocomm_endpoint_get` / `iocomm_conn_get` / `iocomm_discovery_snapshot_get` | `STALE_HANDLE`、`NOT_FOUND`、`INVALID_ARGUMENT`、`INTERNAL`（`snapshot_get` 另有 `NOT_FOUND` = index 越界） |
+| `iocomm_endpoint_lookup` / `iocomm_endpoint_get` / `iocomm_conn_get` / `iocomm_discovery_snapshot_get` | `STALE_HANDLE`、`NOT_FOUND`、`INVALID_ARGUMENT`、`INTERNAL`（`lookup`：名字不存在的本地端点 → `NOT_FOUND`，名字格式非法 → `INVALID_ARGUMENT`；`get`：`index` 0 基、越界 → `NOT_FOUND`；`snapshot_get` 另有 `NOT_FOUND` = index 越界）。**M1 实现状态（2026-12-10）**：`endpoint_lookup` / `endpoint_get` 已接线 |
 | `iocomm_conn_count` / `iocomm_discovery_snapshot_count` | `STALE_HANDLE`、`INTERNAL`（**count 族：成功与出错都写 `err`**——成功 `code = ICOMM_OK`，出错置码并返回 0；调用方**无需预置 `err`** 即可读 `err.code` 区分「0 条」与「出错」，见 §3.1 count 族例外，2026-12-01 N-89） |
 | `iocomm_endpoint_count` | **无错误通道**（AC-95 豁免）：签名无 `err`；`rt` 无效时返回 **0**，与「该 Runtime 没有端点」不可区分——调用方若需区分，用 `iocomm_endpoint_get` 或任何带 `err` 的入口探测 |
-| `iocomm_endpoint_name_state` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INTERNAL`（错误码仍走 `err`，返回值恒为 0） |
+| `iocomm_endpoint_name_state` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INTERNAL`（错误码仍走 `err`，返回值恒为 0）。**M1 实现状态（2026-12-10）**：已接线；三态经进程级名字锁探测（本进程本地表含全部 Runtime → `HELD_BY_SELF`，OS 命名对象 → `HELD_BY_OTHER`，皆无 → `FREE`）；成功也写 `err.code=ICOMM_OK`（N-89 值可判别）。**Stopped 下可用**（只读查询） |
 | `iocomm_endpoint_local_addr` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（**纯出站端点**没有监听地址，见 §5.1c 规则 1）、`RESOURCE_EXHAUSTED`、`INTERNAL` |
 | `iocomm_endpoint_set_overflow` | `STALE_HANDLE`（含**句柄属于其他 Runtime**）、`INVALID_ARGUMENT`（枚举非法）、`INTERNAL` |
 | `iocomm_endpoint_accept` | `STALE_HANDLE`、`INVALID_ARGUMENT`（**纯出站端点**——`listen_transport` 与 `listen_addr` 均空，§5.1c 规则 1——没有可交付的入站连接）、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `INVALID_STATE`**——它与端点级收消息（`iocomm_subscribe(ep)` / `iocomm_endpoint_recv(ep)`）是**两条正交的轴**，可任意顺序注册（2026-11-05，N-37，见 §6.4 开头的「正交性」段） |
@@ -387,7 +387,7 @@ int32_t iocomm_runtime_create(const iocomm_runtime_config* cfg,
  * |---|---|
  * | **Created**（create 后、start 前） | 创建端点 / 连接 / 订阅 / 监控者 / 启动发现；消息可入队但**不会发出**。**`run_once` / `run_for` 亦可用**（manual 模式下驱动 loop 的唯一手段，Created 起即可驱动——与下方「manual 下 `start` 只做状态迁移」一致，2026-12-02 N-110） |
  * | **Running** | 全部操作 |
- * | **Stopped**（stop 后） | 只能 `stop`（幂等）/ `drain` / `destroy` / **`run_once` / `run_for`** / **对象释放类**（`endpoint_destroy` / `conn_destroy` / `conn_abort` / `conn_close_graceful` / `unsubscribe` / `monitor_close`——停止不关闭连接，清理仍须可做）/ 只读查询；**其余写操作**返回 `ICOMM_ERR_CLOSED`；句柄仍然有效。**自动重连属于写操作 → 停止**；已登记的 `on_done` 仍会触发。**`run_once` 在 Stopped 下合法**——manual 模式的 `drain` 正需要继续驱动 loop 才能排空。**只读查询的完整白名单**（2026-11-18，N-57 补全；2026-12-01 N-94 补 `monitor_poll` / `*_recv`）：`conn_status` / `stats_snapshot` / `endpoint_count` / `endpoint_get` / `endpoint_lookup` / `conn_get` / `conn_count` / `discovery_snapshot_take/count/get/release` / `diagnostic_dump` / `runtime_node_id` / `runtime_node_name` / `endpoint_local_addr` / `monitor_get_stats` / **`monitor_poll`**（读已产生记录，不写新数据）/ **`endpoint_recv` / `conn_recv`**（排空在途入站，只读语义；Stopped 下 `stop` 不关闭连接、只停止接受新写，残留可读）——**凡是只读的都在此列**，不受 `CLOSED` 影响 |
+ * | **Stopped**（stop 后） | 只能 `stop`（幂等）/ `drain` / `destroy` / **`run_once` / `run_for`** / **对象释放类**（`endpoint_destroy` / `conn_destroy` / `conn_abort` / `conn_close_graceful` / `unsubscribe` / `monitor_close`——停止不关闭连接，清理仍须可做）/ 只读查询；**其余写操作**返回 `ICOMM_ERR_CLOSED`；句柄仍然有效。**自动重连属于写操作 → 停止**；已登记的 `on_done` 仍会触发。**`run_once` 在 Stopped 下合法**——manual 模式的 `drain` 正需要继续驱动 loop 才能排空。**只读查询的完整白名单**（2026-11-18，N-57 补全；2026-12-01 N-94 补 `monitor_poll` / `*_recv`）：`conn_status` / `stats_snapshot` / `endpoint_count` / `endpoint_get` / `endpoint_lookup` / **`endpoint_name_state`**（2026-12-10 补：纯探测、只读、无副作用；探测非原子、与 create 间有 TOCTOU，仅诊断用——停止后诊断名字占用）/ `conn_get` / `conn_count` / `discovery_snapshot_take/count/get/release` / `diagnostic_dump` / `runtime_node_id` / `runtime_node_name` / `endpoint_local_addr` / `monitor_get_stats` / **`monitor_poll`**（读已产生记录，不写新数据）/ **`endpoint_recv` / `conn_recv`**（排空在途入站，只读语义；Stopped 下 `stop` 不关闭连接、只停止接受新写，残留可读）——**凡是只读的都在此列**，不受 `CLOSED` 影响 |
  * | 已销毁 | 任意入口返回 `ICOMM_ERR_STALE_HANDLE` |
  *
  * - `start` 在 Running 上重复调用返回 `ICOMM_OK`（幂等）；在 Stopped 上调用返回 **`ICOMM_ERR_CLOSED`**
@@ -729,14 +729,16 @@ int32_t iocomm_endpoint_create(iocomm_runtime_t rt,
 int32_t iocomm_endpoint_destroy(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                 iocomm_error* err);
 
-/* 按名字查询本地端点 */
+/* 按名字查询本地端点（FR-1.3）。未找到 → NOT_FOUND；名字格式非法 → INVALID_ARGUMENT（非 NOT_FOUND）。 */
 int32_t iocomm_endpoint_lookup(iocomm_runtime_t rt,
                                const char* name, uint64_t name_len,
                                iocomm_endpoint_t* out_ep, iocomm_error* err);
 
 /* 枚举本地端点。
  * `iocomm_endpoint_count` **无错误通道**（AC-95 豁免）：`rt` 无效时返回 **0**，
- * 与「没有端点」不可区分——需要区分时改用带 `err` 的 `iocomm_endpoint_get` 探测。 */
+ * 与「没有端点」不可区分——需要区分时改用带 `err` 的 `iocomm_endpoint_get` 探测。
+ * `iocomm_endpoint_get` 的 `index` **0 基**，按句柄表**槽位下标升序**（跳过空槽）取第 index 个存活端点；
+ * 越界 → NOT_FOUND。 */
 uint32_t iocomm_endpoint_count(iocomm_runtime_t rt);
 int32_t  iocomm_endpoint_get  (iocomm_runtime_t rt, uint32_t index,
                                iocomm_endpoint_t* out_ep, iocomm_error* err);

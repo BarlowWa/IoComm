@@ -11,6 +11,8 @@ use std::os::unix::net::{SocketAddr, UnixDatagram};
 
 use iocomm_core::error::ErrorCode;
 
+use super::NameState;
+
 /// 一个已绑定抽象名字的 socket（RAII：drop 关闭 fd 即释放名字）。
 #[derive(Debug)]
 pub(crate) struct OsLock {
@@ -30,5 +32,25 @@ impl OsLock {
             // 其他 OS 错误（权限 / 资源等）→ INTERNAL。
             Err(_) => Err(ErrorCode::Internal),
         }
+    }
+}
+
+/// 非破坏性探测：试绑抽象名后**立即释放**，据结果判他手占用否。
+///
+/// 抽象名无「只查不占」的原子 syscall，故采用「bind 成功即空闲（随后 drop 释放）／`AddrInUse` 即他手持有」
+/// 的瞬时占位语义——窗口在 `bind` 与 `drop` 之间（syscall 级、极短），契约承认 `probe→create` 的 TOCTOU
+/// （FR-1.5，`create` 返回值权威）。
+pub(crate) fn probe(name: &str) -> Result<NameState, ErrorCode> {
+    let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|_| ErrorCode::Internal)?;
+    match UnixDatagram::bind_addr(&addr) {
+        // 绑上即无人持有；立即释放（drop），不残留。
+        Ok(socket) => {
+            drop(socket);
+            Ok(NameState::Free)
+        }
+        // 他进程已绑定 → 他手持有。
+        Err(e) if e.kind() == ErrorKind::AddrInUse => Ok(NameState::HeldByOther),
+        // 其他 bind 错误 → 内部故障（Linux 无「无法推断存在性」的模糊态）。
+        Err(_) => Err(ErrorCode::Internal),
     }
 }

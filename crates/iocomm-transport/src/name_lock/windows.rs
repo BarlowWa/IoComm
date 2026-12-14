@@ -18,11 +18,18 @@ use std::os::windows::ffi::OsStrExt;
 
 use iocomm_core::error::ErrorCode;
 
+use super::NameState;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(
         lp_mutex_attributes: *mut std::ffi::c_void,
         b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn OpenMutexW(
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
         lp_name: *const u16,
     ) -> *mut std::ffi::c_void;
     fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
@@ -31,6 +38,10 @@ extern "system" {
 
 /// `ERROR_ALREADY_EXISTS`（winerror.h 183）。
 const ERROR_ALREADY_EXISTS: u32 = 183;
+/// `ERROR_FILE_NOT_FOUND`（winerror.h 2）——`OpenMutexW` 对不存在的命名对象返回之。
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// `SYNCHRONIZE`（winnt.h 0x0010_0000）——打开 mutex 仅需此访问权即可确认其存在，不触发所有权。
+const SYNCHRONIZE: u32 = 0x0010_0000;
 
 /// 一个已占用的命名 mutex 句柄（RAII：drop 即 `CloseHandle` 释放名字）。
 #[derive(Debug)]
@@ -66,6 +77,44 @@ impl Drop for OsLock {
         unsafe {
             CloseHandle(self.handle);
         }
+    }
+}
+
+/// 非破坏性探测一个命名 mutex 是否存在（他手持有）。
+///
+/// 用 `OpenMutexW`——**只打开、非创建、非 wait**：句柄非 NULL 即对象存在（关句柄后返回他手持有）；
+/// NULL 时按 `GetLastError()` 区分「不存在」（`ERROR_FILE_NOT_FOUND` → 空闲）与「其余失败」（含访问被拒
+/// → 保守判**存在**，绝不误报空闲）。`Global\`→`Local\` 同口径：某命名空间空闲才继续试下一个。
+fn probe_mutex(full_name: &str) -> Result<NameState, ErrorCode> {
+    let wide: Vec<u16> = OsStr::new(full_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: 传入 SYNCHRONIZE、不继承句柄、指向 NUL 结尾宽串的非空指针。
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        // SAFETY: GetLastError 只读、无参数。
+        let last = unsafe { GetLastError() };
+        if last == ERROR_FILE_NOT_FOUND {
+            return Ok(NameState::Free);
+        }
+        // 其余（含 ERROR_ACCESS_DENIED）：对象很可能存在，只是无权打开——保守判他手持有。
+        return Ok(NameState::HeldByOther);
+    }
+    // 对象存在：关掉句柄（不占、不 wait），报告他手持有。
+    // SAFETY: handle 非空、由 OpenMutexW 合法返回。
+    unsafe {
+        CloseHandle(handle);
+    }
+    Ok(NameState::HeldByOther)
+}
+
+/// 非破坏性三态探测（镜像 [`OsLock::try_acquire`] 的 `Global\`→`Local\` 命名空间顺序）。
+pub(crate) fn probe(name: &str) -> Result<NameState, ErrorCode> {
+    // Global\ 存在即他手持有；不存在再试 Local\（与 acquire 的命名空间顺序一致）。
+    match probe_mutex(&format!("Global\\{name}"))? {
+        NameState::Free => probe_mutex(&format!("Local\\{name}")),
+        other => Ok(other),
     }
 }
 

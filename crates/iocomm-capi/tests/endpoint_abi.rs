@@ -35,6 +35,21 @@ extern "C" {
     ) -> i32;
     fn iocomm_endpoint_destroy(rt: u64, ep: u64, err: *mut AbiError) -> i32;
     fn iocomm_endpoint_count(rt: u64) -> u32;
+    // —— 查询 API（lookup / get / name_state）——
+    fn iocomm_endpoint_lookup(
+        rt: u64,
+        name: *const c_char,
+        name_len: u64,
+        out_ep: *mut u64,
+        err: *mut AbiError,
+    ) -> i32;
+    fn iocomm_endpoint_get(rt: u64, index: u32, out_ep: *mut u64, err: *mut AbiError) -> i32;
+    fn iocomm_endpoint_name_state(
+        rt: u64,
+        name: *const c_char,
+        name_len: u64,
+        err: *mut AbiError,
+    ) -> i32;
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -600,4 +615,198 @@ fn reconfigure_ignores_unsupported_fields() {
     // SAFETY: 指针有效。
     assert_eq!(unsafe { iocomm_runtime_reconfigure(rt, &cfg, &mut err) }, 0);
     let _ = &mut err;
+}
+
+// ───────────────────────── 查询 API：lookup / get / name_state ─────────────────────────
+
+/// 用 (ptr,len) 调用 lookup，返回 (rc, out_ep)。
+fn call_lookup(rt: u64, name: &[u8]) -> (i32, u64) {
+    let mut ep = 0u64;
+    let mut err = sentinel();
+    // SAFETY: name 切片有效；指针有效。
+    let rc = unsafe {
+        iocomm_endpoint_lookup(
+            rt,
+            name.as_ptr() as *const c_char,
+            name.len() as u64,
+            &mut ep,
+            &mut err,
+        )
+    };
+    (rc, ep)
+}
+
+#[test]
+fn lookup_hit_miss_invalid_null_and_stale() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"lk-ep");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    // 命中 → 同一句柄。
+    let (rc, got) = call_lookup(rt, b"lk-ep");
+    assert_eq!(rc, 0);
+    assert_eq!(got, ep, "lookup 命中应回同一句柄");
+    // 未命中 → NOT_FOUND。
+    assert_eq!(call_lookup(rt, b"lk-miss").0, ErrorCode::NotFound as i32);
+    // 非法名（空 / 空段）→ INVALID_ARGUMENT（非 NOT_FOUND）。
+    assert_eq!(call_lookup(rt, b"").0, ErrorCode::InvalidArgument as i32);
+    assert_eq!(
+        call_lookup(rt, b"a//b").0,
+        ErrorCode::InvalidArgument as i32
+    );
+    // NULL out_ep → INVALID_ARGUMENT。
+    let mut err = sentinel();
+    // SAFETY: out_ep 传 NULL（被测输入）。
+    unsafe {
+        assert_eq!(
+            iocomm_endpoint_lookup(
+                rt,
+                b"lk-ep".as_ptr() as *const c_char,
+                5,
+                std::ptr::null_mut(),
+                &mut err,
+            ),
+            ErrorCode::InvalidArgument as i32
+        );
+    }
+    // stale rt → STALE_HANDLE。
+    let stale = {
+        let mut r = 0u64;
+        let mut e = sentinel();
+        // SAFETY: 指针有效。
+        unsafe {
+            assert_eq!(
+                iocomm_runtime_create(&good_runtime_cfg(), &mut r, &mut e),
+                0
+            );
+            iocomm_runtime_destroy(r);
+        }
+        r
+    };
+    assert_eq!(
+        call_lookup(stale, b"lk-ep").0,
+        ErrorCode::StaleHandle as i32
+    );
+}
+
+#[test]
+fn get_zero_based_enumeration_bounds_null_and_stale() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut c1 = good_ep_cfg();
+    with_name(&mut c1, b"get-a");
+    let (e1, r1) = create_ep(rt, &c1);
+    assert_eq!(r1, 0);
+    let mut c2 = good_ep_cfg();
+    with_name(&mut c2, b"get-b");
+    let (e2, r2) = create_ep(rt, &c2);
+    assert_eq!(r2, 0);
+    // 0 基：get(0)=e1、get(1)=e2。
+    let mut out = 0u64;
+    let mut err = sentinel();
+    // SAFETY: 指针有效。
+    unsafe {
+        assert_eq!(iocomm_endpoint_get(rt, 0, &mut out, &mut err), 0);
+        assert_eq!(out, e1);
+        assert_eq!(iocomm_endpoint_get(rt, 1, &mut out, &mut err), 0);
+        assert_eq!(out, e2);
+    }
+    // 越界 → NOT_FOUND。
+    assert_eq!(
+        unsafe { iocomm_endpoint_get(rt, 2, &mut out, &mut err) },
+        ErrorCode::NotFound as i32
+    );
+    // NULL out_ep → INVALID_ARGUMENT。
+    // SAFETY: out 传 NULL。
+    unsafe {
+        assert_eq!(
+            iocomm_endpoint_get(rt, 0, std::ptr::null_mut(), &mut err),
+            ErrorCode::InvalidArgument as i32
+        );
+    }
+    // stale rt → STALE_HANDLE。
+    let stale = {
+        let mut r = 0u64;
+        let mut e = sentinel();
+        // SAFETY: 指针有效。
+        unsafe {
+            assert_eq!(
+                iocomm_runtime_create(&good_runtime_cfg(), &mut r, &mut e),
+                0
+            );
+            iocomm_runtime_destroy(r);
+        }
+        r
+    };
+    assert_eq!(
+        unsafe { iocomm_endpoint_get(stale, 0, &mut out, &mut err) },
+        ErrorCode::StaleHandle as i32
+    );
+}
+
+fn call_name_state(rt: u64, name: &[u8], err: *mut AbiError) -> i32 {
+    // SAFETY: name 切片有效。
+    unsafe {
+        iocomm_endpoint_name_state(rt, name.as_ptr() as *const c_char, name.len() as u64, err)
+    }
+}
+
+#[test]
+fn name_state_self_free_invalid_and_n89_ok_marker() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"ns-self");
+    assert_eq!(create_ep(rt, &cfg).1, 0);
+    // HELD_BY_SELF(1)：本 Runtime 持名。预置哨兵 err → 成功路径应被改写为 code=OK(0)（N-89）。
+    let mut err = sentinel();
+    assert_eq!(
+        call_name_state(rt, b"ns-self", &mut err),
+        1,
+        "本进程持名 → 1"
+    );
+    assert_eq!(err.code, 0, "N-89：成功也写 err.code=ICOMM_OK（哨兵被改）");
+    assert_ne!(err.size, 0xDEAD, "N-89：成功也写 err.size");
+    // FREE(0)：未注册名。同样应写 err.code=OK，调用方可据此区分 FREE 与错误。
+    let mut err = sentinel();
+    assert_eq!(
+        call_name_state(rt, b"ns-free-unused", &mut err),
+        0,
+        "空闲 → 0"
+    );
+    assert_eq!(err.code, 0, "N-89：FREE(0) 成功也写 code=OK");
+    // 非法名 → 返 0 且 err.code=INVALID_ARGUMENT（调用方先查 err 区分）。
+    let mut err = sentinel();
+    assert_eq!(call_name_state(rt, b"", &mut err), 0, "错误时返回 0");
+    assert_eq!(
+        err.code,
+        ErrorCode::InvalidArgument as i32,
+        "非法名 → err 报告 INVALID_ARGUMENT"
+    );
+    // err == NULL 允许：成功时只返状态值、不写任何东西。
+    // SAFETY: err 为 NULL（被测输入）。
+    assert_eq!(call_name_state(rt, b"ns-self", std::ptr::null_mut()), 1);
+}
+
+#[test]
+fn name_state_stale_runtime_is_stale_handle() {
+    let _g = lock();
+    let stale = {
+        let mut r = 0u64;
+        let mut e = sentinel();
+        // SAFETY: 指针有效。
+        unsafe {
+            assert_eq!(
+                iocomm_runtime_create(&good_runtime_cfg(), &mut r, &mut e),
+                0
+            );
+            iocomm_runtime_destroy(r);
+        }
+        r
+    };
+    let mut err = sentinel();
+    assert_eq!(call_name_state(stale, b"ns-x", &mut err), 0, "错误时返回 0");
+    assert_eq!(err.code, ErrorCode::StaleHandle as i32);
 }

@@ -82,7 +82,7 @@ pub unsafe fn decode(cfg: *const RuntimeConfigC) -> Result<RuntimeConfig, ErrorC
 ///
 /// # Safety
 /// `ptr` 为 NULL 或指向至少 `len` 字节可读内存。
-unsafe fn decode_str(ptr: *const c_char, len: u64) -> Result<String, ErrorCode> {
+pub(crate) unsafe fn decode_str(ptr: *const c_char, len: u64) -> Result<String, ErrorCode> {
     if len == 0 {
         return Ok(String::new());
     }

@@ -164,6 +164,21 @@ impl<O> HandleTable<O> {
             .count() as u32
     }
 
+    /// 按**槽位下标升序**列出指定种类存活对象的句柄（枚举用，如 `endpoint_get` 的 0 基 `nth`）。
+    ///
+    /// 索引 0 的永久占位 `None` 被跳过；已释放（`object: None`）的槽不计入。与 [`count`](Self::count)
+    /// 同款过滤——下标升序即槽位顺序，**跳过空洞**后仍保持升序（复用的空闲槽以新下标参与排序）。
+    /// 句柄由当前代际重新编码，故对存活对象恒可 [`get`](Self::get)。
+    pub fn handles_of(&self, kind: Kind) -> impl Iterator<Item = u64> + '_ {
+        let label = self.label;
+        self.slots.iter().enumerate().filter_map(move |(i, s)| {
+            s.as_ref()
+                .filter(|slot| slot.object.is_some() && slot.kind == kind)
+                // 窄化证明：i ≤ slots.len()-1 ≤ max_handles ≤ MAX_HANDLES = MAX_INDEX < 2^32，故 `i as u32` 无损。
+                .map(|slot| pack(slot.generation, label, i as u32))
+        })
+    }
+
     /// 插入对象，返回其句柄。超 `max_handles` → `ResourceExhausted`。
     ///
     /// 优先复用第一个空闲槽（代际沿用其「已 +1」的值）；否则追加新槽（代际从 1 起）。
@@ -423,5 +438,41 @@ mod tests {
         assert_eq!(t.count(Kind::Endpoint), 2);
         assert_eq!(t.count(Kind::Conn), 1);
         let _ = c;
+    }
+
+    #[test]
+    fn handles_of_filters_kind_and_is_slot_ascending() {
+        // 端点与连接交错插入：handles_of(Endpoint) 只吐端点、且按槽位下标升序（= 插入序，因无空洞）。
+        let mut t = table(1, 0);
+        let e0 = t.insert(Kind::Endpoint, 10).unwrap();
+        let _c = t.insert(Kind::Conn, 20).unwrap();
+        let e1 = t.insert(Kind::Endpoint, 11).unwrap();
+        let got: Vec<u64> = t.handles_of(Kind::Endpoint).collect();
+        assert_eq!(got, vec![e0, e1], "只端点、按槽位升序");
+        // 每个句柄都能 get 回原对象（代际编码正确）。
+        assert_eq!(*t.get(got[0], Kind::Endpoint).unwrap(), 10);
+        assert_eq!(*t.get(got[1], Kind::Endpoint).unwrap(), 11);
+        // 连接种单列。
+        assert_eq!(t.handles_of(Kind::Conn).count(), 1);
+        assert_eq!(t.handles_of(Kind::Monitor).count(), 0);
+    }
+
+    #[test]
+    fn handles_of_skips_holes_and_remove() {
+        let mut t = table(1, 0);
+        let e0 = t.insert(Kind::Endpoint, 10).unwrap();
+        let e1 = t.insert(Kind::Endpoint, 11).unwrap();
+        let e2 = t.insert(Kind::Endpoint, 12).unwrap();
+        // 销毁中间槽：制造空槽。剩余仍按槽位升序、跳过空洞。
+        t.remove(e1, Kind::Endpoint).unwrap();
+        let got: Vec<u64> = t.handles_of(Kind::Endpoint).collect();
+        assert_eq!(got, vec![e0, e2], "跳过被移除的空槽，余项仍升序");
+        // 复用该空槽：新对象以新代际重新出现在中间下标处。
+        let e1b = t.insert(Kind::Endpoint, 21).unwrap();
+        let got2: Vec<u64> = t.handles_of(Kind::Endpoint).collect();
+        assert_eq!(got2, vec![e0, e1b, e2], "复用槽以其中间下标参与排序");
+        // nth(0 基) 语义与门面 endpoint_get 一致。
+        assert_eq!(t.handles_of(Kind::Endpoint).nth(1), Some(e1b));
+        assert_eq!(t.handles_of(Kind::Endpoint).nth(3), None, "越界 → None");
     }
 }

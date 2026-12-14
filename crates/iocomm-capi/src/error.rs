@@ -35,6 +35,25 @@ pub unsafe fn set_err(err: *mut AbiError, code: ErrorCode, msg: &str) {
     write_message(&mut e.message, msg);
 }
 
+/// **值可判别入口**的成功路径标记（c-abi.md §3.1 N-89）：当返回值本身可能是合法值、且与失败值同形
+/// （如 `iocomm_endpoint_name_state` 返回值 `0` = `ICOMM_NAME_FREE`，错误时同样返回 `0`），调用方无法
+/// 仅凭返回值区分「成功（含 0）」与「出错」。故成功时**显式**把 `err.code` 置为确定值 `ICOMM_OK`——
+/// 调用方**无需预置 `err`** 即可据 `err.code` 判断成败（`size` / `message` 是否更新不限）。
+///
+/// `err` 为 NULL → 不写（同 [`set_err`]；此时调用方须改用「值 + 另一带 err 的探测入口」）。
+///
+/// # Safety
+/// `err` 为 NULL 或指向一个可写的 [`AbiError`]。
+pub unsafe fn mark_ok(err: *mut AbiError) {
+    if err.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 err 是有效可写的 AbiError（或 NULL，已提前返回）。
+    let e = unsafe { &mut *err };
+    e.size = std::mem::size_of::<AbiError>() as u32;
+    e.code = ErrorCode::Ok as i32;
+}
+
 /// 把 `msg` 截断（≤255 B 且在 UTF-8 字符边界）并 NUL 结尾写入固定缓冲。不 panic。
 fn write_message(buf: &mut [c_char; 256], msg: &str) {
     let bytes = msg.as_bytes();

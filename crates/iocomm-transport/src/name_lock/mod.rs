@@ -41,6 +41,13 @@
 //!   测试/同机多次运行在真实 OS 命名空间上互撞。
 //! - [`NameLock::with_namespace`]：**原样使用**给定前缀——两个实例/两个进程传同一前缀即映射到同一 OS 锁名，
 //!   用于「单进程内独立本地表两实例 → OS 层 Conflict」的可测 seam，以及**真子进程**跨进程测试。
+//!
+//! ## 三态探测（FR-1.5）
+//!
+//! [`NameLock::probe`] 返回 [`NameState`]（`Free` / `HeldBySelf` / `HeldByOther`），**非破坏性**（不占名、不改本地表）：
+//! 先查本地表（命中 → `HeldBySelf`，覆盖本进程另一实例/运行时），再探 OS 命名对象（他进程 → `HeldByOther`）。
+//! 仅用于注册前探测与诊断——`create` 的返回值才是权威（probe→create 间有 TOCTOU）。各平台 `probe`
+//! 对「无法确证不存在」的情形按**安全侧保守判存在**（绝不错报 `Free`），平台实现见各 `linux.rs` / `windows.rs` / `stub.rs`。
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +89,17 @@ fn unique_prefix() -> String {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// 端点名唯一性三态（FR-1.5）。仅用于注册前探测与诊断；`create` 的返回值才是权威（架构 §6.4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameState {
+    /// 空闲：本进程与他进程都未持有。
+    Free,
+    /// 本进程（含本进程任一 [`NameLock`] 实例 / 运行时）已持有。
+    HeldBySelf,
+    /// 他进程已持有。
+    HeldByOther,
 }
 
 struct Inner {
@@ -174,6 +192,32 @@ impl NameLock {
             name: owned,
             os: Some(os),
         })
+    }
+
+    /// **非破坏性**三态探测（FR-1.5）：不占名、不改本地表；判定口径与 [`acquire`](Self::acquire) 一致。
+    ///
+    /// 先查本实例本地表（命中 → [`NameState::HeldBySelf`]，覆盖本进程的另一 [`NameLock`] 实例 / 运行时），
+    /// 再非破坏性探 OS 命名对象（他进程 → [`NameState::HeldByOther`]，皆无 → [`NameState::Free`]）。
+    ///
+    /// # Errors
+    /// - [`ErrorCode::InvalidArgument`]：`name` 为空（格式校验由门面负责，此处仅防御）；
+    /// - [`ErrorCode::Internal`]：OS 探测本身失败（无法确证「不存在」时，平台实现按安全侧保守判存在，详见各平台 `probe`）。
+    pub fn probe(&self, name: &str) -> Result<NameState, ErrorCode> {
+        if name.is_empty() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        // 持本地锁贯穿 OS 探测（与 acquire 同理）：避免本进程并发 acquire 在「已查本地 / 未探 OS」窗口插入，
+        // 使我们误把他进程对象判成本进程。持锁期间本进程无人能 acquire ⇒ OS 被占必属他进程。
+        let held = self.inner.lock_held();
+        if held.contains(name) {
+            return Ok(NameState::HeldBySelf);
+        }
+        let os_name = format!(
+            "{}/{:016x}",
+            self.inner.prefix,
+            stable_hash(name.as_bytes())
+        );
+        platform::probe(&os_name)
     }
 }
 
@@ -271,5 +315,49 @@ mod tests {
         let b = NameLock::with_namespace(&uniq("ns-b"));
         let _ga = a.acquire("svc").unwrap();
         assert!(b.acquire("svc").is_ok(), "不同命名空间的同名应各自成功");
+    }
+
+    #[test]
+    fn probe_empty_is_invalid_argument() {
+        // 全平台：空名防御。非破坏性——不影响后续状态。
+        let l = NameLock::new();
+        assert_eq!(l.probe("").err(), Some(E::InvalidArgument));
+    }
+
+    #[test]
+    fn probe_fresh_namespace_is_free() {
+        // 全新唯一前缀：本进程无持、OS 无他持 → Free（全平台可跑；stub 恒 Free）。
+        let l = NameLock::with_namespace(&uniq("probe-free"));
+        assert_eq!(l.probe("svc"), Ok(NameState::Free));
+    }
+
+    #[test]
+    fn probe_self_after_acquire_then_free_after_drop() {
+        // 同实例持名 → HeldBySelf；drop → 回 Free。全平台（本地表逻辑）。
+        let l = NameLock::with_namespace(&uniq("probe-self"));
+        let g = l.acquire("svc").unwrap();
+        assert_eq!(l.probe("svc"), Ok(NameState::HeldBySelf));
+        // probe 非破坏性：再探仍是 Self（未误释放）。
+        assert_eq!(l.probe("svc"), Ok(NameState::HeldBySelf));
+        drop(g);
+        assert_eq!(l.probe("svc"), Ok(NameState::Free));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn probe_other_instance_shared_namespace_is_held_by_other() {
+        // 关键 seam：a 持名，b（独立本地表、同前缀）的 probe 必须走 OS → HeldByOther（不是 Self）。
+        let prefix = uniq("probe-other");
+        let a = NameLock::with_namespace(&prefix);
+        let b = NameLock::with_namespace(&prefix);
+        let ga = a.acquire("svc").unwrap();
+        assert_eq!(
+            b.probe("svc"),
+            Ok(NameState::HeldByOther),
+            "他手（另一本地表实例）持名 → OS 探测判 HeldByOther"
+        );
+        // a 释放后 b 再探 → Free（恢复、非破坏性）。
+        drop(ga);
+        assert_eq!(b.probe("svc"), Ok(NameState::Free));
     }
 }
