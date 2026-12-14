@@ -30,10 +30,15 @@ echo "[check-rust] 1/4 cargo fmt --check"
 cargo fmt --all --check || fail "格式化检查未通过（跑 \`cargo fmt --all\` 修复）"
 
 echo "[check-rust] 2/4 cargo clippy -D warnings"
-cargo clippy --workspace --all-targets -- -D warnings || fail "clippy 有告警（视为错误）"
+# --all-features：让 `#[cfg(feature = ...)]` 门控的代码也进入 lint。否则将来引入 feature 时，
+# 门控代码会被 `cargo test --all-features` 编译执行、却逃过本步 `-D warnings`（测试绿但告警未拦）。
+cargo clippy --workspace --all-targets --all-features -- -D warnings || fail "clippy 有告警（视为错误）"
 
 echo "[check-rust] 3/4 cargo test"
-cargo test --workspace || fail "单元测试失败"
+# --all-features：让 `#[cfg(feature = ...)]` 门控的测试用例可见并执行——否则它们不进编译、
+# 不进 `--list`、也不报错（「测试静默缺席」，EXEC-006 对账会误判）。与上一步 clippy 的
+# `--all-features` 对齐：同一组 feature 既被 lint 覆盖、也被执行覆盖。无 feature 时两处均为 no-op。
+cargo test --workspace --all-features || fail "单元测试失败"
 
 echo "[check-rust] 4/4 cargo build (debug)"
 cargo build || fail "debug 构建失败"

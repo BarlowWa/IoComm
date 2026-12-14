@@ -345,6 +345,8 @@ mod tests {
     #[test]
     fn idle_round_waits_budget_then_timeout() {
         // 无任何源、无计时器：run_once(预算) 等满预算后仍空闲 → Timeout。
+        // 计时断言（DET-002 显式例外，同 runtime.rs 的 run_for 用例）：无计时器时 `poll_timeout` 原样返回预算，
+        // `poll.poll` 走真实 OS 超时——注入时钟不参与这次等待，故墙钟是唯一有意义的观测；阈值放宽到 25 ms 防慢 CI 抖动。
         let mut ev = EventLoop::<()>::new(Box::new(SystemClock)).unwrap();
         let mut ctx = ();
         let t0 = Instant::now();
@@ -469,6 +471,8 @@ mod tests {
     #[test]
     fn run_for_runs_for_duration_and_never_timeout() {
         // 空循环、无计时器：run_for 等满时长后 Ok（空闲 Timeout 不外传）。
+        // 计时断言（DET-002 显式例外，同 runtime.rs 的 run_for 用例）：`run_for` 的契约就是「累计真实运行时长」，
+        // 必须真实墙钟；阈值放宽到 25 ms 防慢 CI 抖动。
         let mut ev = EventLoop::<()>::new(Box::new(SystemClock)).unwrap();
         let mut ctx = ();
         let t0 = Instant::now();

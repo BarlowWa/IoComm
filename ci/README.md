@@ -157,9 +157,13 @@ bash ci/check-rust.sh            # fmt --check + clippy -D warnings + test + deb
 bash ci/check-rust.sh --release  # 额外跑 release build（LTO/strip/abort 路径）
 ```
 
-依次运行 `cargo fmt --all --check` → `cargo clippy --workspace --all-targets -D warnings`
-→ `cargo test --workspace` → `cargo build`（`--release` 时再加 `cargo build --release`）。
+依次运行 `cargo fmt --all --check` → `cargo clippy --workspace --all-targets --all-features -D warnings`
+→ `cargo test --workspace --all-features` → `cargo build`（`--release` 时再加 `cargo build --release`）。
 任一步失败即以非 0 退出并点名是哪一步。本地与 CI（`rust-checks` 作业）用**同一条命令**。
+
+> clippy 与 test 两步都带 `--all-features`：让 `#[cfg(feature = ...)]` 门控的代码/测试进入 `-D warnings`
+> 与执行范围——否则门控用例会静默缺席（不进编译、不进 `--list`、也不报错），门控代码也会逃过 lint。
+> 当前工作区无 `[features]`，两处均为 no-op；引入 feature 后自动生效。
 
 ---
 
