@@ -69,11 +69,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
-use iocomm_core::clock::{Clock, SystemClock};
+use iocomm_core::clock::{Clock, SystemClock, SystemWallClock, WallClock};
 use iocomm_core::error::ErrorCode;
 use iocomm_core::event_loop::{ControlHandle, EventLoop};
 use iocomm_core::handle::{HandleTable, Kind, MAX_HANDLES};
 use iocomm_core::label::{self, LabelAllocator};
+use iocomm_core::message::Message;
 use iocomm_transport::inproc::{
     self, Capacity, ChannelReceiver, ChannelSender, InprocListener, RecvOutcome, Waker,
 };
@@ -84,7 +85,8 @@ use crate::endpoint::{validate_endpoint_name, Endpoint, EndpointConfig, InprocEn
 use crate::inproc_route;
 
 /// 端点级推送接收回调（`endpoint_subscribe` 安装）：在端点所属 Runtime 的 loop 线程上逐条投递入站成员消息。
-type EndpointMsgCb = Box<dyn Fn(Vec<u8>) + Send>;
+/// 消息已由投递点填好 `from`/`source_node`（见 `drain_recv`）。
+type EndpointMsgCb = Box<dyn Fn(Message) + Send>;
 
 // ── loop 上下文：对象表 + 收发排空（`EventLoop<RuntimeObjects>` 的 `C`）──
 //
@@ -100,7 +102,7 @@ struct Conn {
     /// 本连接接收队列在本 Runtime 的排空标识（`recv_index` 的反向键）。
     recv_id: u64,
     /// 接收回调（`conn_subscribe` 设置）；`Some` 时排空任务逐条回调，`None` 时留给 `conn_recv`。
-    recv_cb: Option<Box<dyn Fn(Vec<u8>) + Send>>,
+    recv_cb: Option<Box<dyn Fn(Message) + Send>>,
     /// 对端 Runtime 的 node_id（inproc 同地址空间直接读取；供将来 `conn_peer`/诊断读取）。
     #[allow(dead_code)]
     peer_node_id: u64,
@@ -111,6 +113,9 @@ struct Conn {
     /// `false`：消息由本连接的 `conn_recv` / `conn_subscribe` 消费（端点级接收未启用时的默认）。
     /// 在**交付时点**按当时端点是否启用端点级接收决定并冻结，此后不变。
     to_endpoint: bool,
+    /// 本连接**发送**侧的 per-connection 单调序号（从 0 起，每次成功发送 +1；`Message.sequence` 取 +1 后的值）。
+    /// `try_send` 成功后推进（失败/阻塞不消耗，避免序号空洞）。重连=新 `Conn` → 从 1 重新计，符合 wire-format §3。
+    send_seq: u64,
 }
 
 /// 句柄表元素：端点 + 连接（五类对象合计准入，AC-84）。
@@ -187,27 +192,31 @@ impl RuntimeObjects {
             return;
         };
         // 接收对象判定（不可变读）：连接级订阅回调 vs 端点级推送目标。回调为 `Fn`，可经不可变借用读取。
-        let (has_cb, push_target) = match self.objects.get(conn_h, Kind::Conn) {
+        let (has_cb, push_target, peer_node_id) = match self.objects.get(conn_h, Kind::Conn) {
             Ok(Object::Conn(c)) => {
                 let push_target = if c.to_endpoint {
                     c.owner_ep.filter(|ep| self.ep_on_msg.contains_key(ep))
                 } else {
                     None
                 };
-                (c.recv_cb.is_some(), push_target)
+                (c.recv_cb.is_some(), push_target, c.peer_node_id)
             }
-            _ => (false, None),
+            _ => (false, None, 0),
         };
         // 无接收对象：不消费（留给拉取）。
         if !has_cb && push_target.is_none() {
             return;
         }
-        // 先取尽到本地（仅不可变借用通道：内部 `Arc+Mutex`）。
+        // 先取尽到本地（仅不可变借用通道：内部 `Arc+Mutex`）。交付前填 `from`/`source_node`（接收侧职责）。
         let mut drained = Vec::new();
         if let Ok(Object::Conn(conn)) = self.objects.get(conn_h, Kind::Conn) {
             loop {
                 match conn.recv.try_recv() {
-                    RecvOutcome::Item(m) => drained.push(m),
+                    RecvOutcome::Item(mut m) => {
+                        m.from = conn_h;
+                        m.source_node = peer_node_id;
+                        drained.push(m);
+                    }
                     RecvOutcome::Empty | RecvOutcome::Disconnected => break,
                     // `RecvOutcome` 为 `#[non_exhaustive]`：未来变体按「停止排空」处理（保守，不丢已取的）。
                     _ => break,
@@ -270,6 +279,7 @@ impl RuntimeObjects {
             peer_node_id,
             owner_ep: Some(ep_handle),
             to_endpoint,
+            send_seq: 0,
         };
         let conn_h = match self.objects.insert(Kind::Conn, Object::Conn(conn)) {
             Ok(h) => h,
@@ -292,8 +302,18 @@ impl RuntimeObjects {
     /// 端点发送（扇出）。三态逐成员计数：`Ok`→交付+有效；`WouldBlock`→有效不交付；`Disconnected`/已销毁→
     /// 视作不存在并即时剪枝、不计入有效成员（FR-5.2 carve-out）。**`&mut self`**：需摘除已断开成员。
     ///
+    /// `timestamp_ns` / `correlation_id` 由外层 [`Runtime::endpoint_send`] 取一次后传入（同批事件共享同一发送时刻；
+    /// `RuntimeObjects` 本身无挂钟）。每条成员各自构造 `Message`、成功 `try_send` 后才推进其 `send_seq`
+    /// （失败/阻塞不消耗 → 序号无空洞）。
+    ///
     /// 返回已写入成员接收队列的连接数；无有效成员 → `NoReceiver`（含全员断开）；有成员但全满 → `WouldBlock`。
-    pub(crate) fn fan_out(&mut self, ep: u64, payload: &[u8]) -> Result<u32, ErrorCode> {
+    pub(crate) fn fan_out(
+        &mut self,
+        ep: u64,
+        payload: &[u8],
+        timestamp_ns: u64,
+        correlation_id: u64,
+    ) -> Result<u32, ErrorCode> {
         self.objects
             .get(ep, Kind::Endpoint)
             .map_err(ErrorCode::from)?;
@@ -307,16 +327,31 @@ impl RuntimeObjects {
         let mut alive = 0u32;
         let mut dead: Vec<u64> = Vec::new();
         for h in handles {
-            match self.objects.get(h, Kind::Conn) {
-                Ok(Object::Conn(c)) => match c.send.try_send(payload.to_vec()) {
-                    Ok(()) => {
-                        delivered += 1;
-                        alive += 1;
+            // 单次 `get_mut`：读 `send_seq`（不可变）、`try_send`（对 `c.send` 不可变借用，调用后即释放），
+            // 成功后写 `c.send_seq`（可变）——三者在 NLL 下不重叠。`ChannelSender` 不 Clone，故不得克隆。
+            match self.objects.get_mut(h, Kind::Conn) {
+                Ok(Object::Conn(c)) => {
+                    // 本端「下一个序号」= send_seq + 1；仅成功后提交（失败/阻塞不推进，避免空洞）。
+                    let next_seq = c.send_seq + 1;
+                    let msg = Message {
+                        payload: payload.to_vec(),
+                        sequence: next_seq,
+                        timestamp_ns,
+                        correlation_id,
+                        from: 0,
+                        source_node: 0,
+                    };
+                    match c.send.try_send(msg) {
+                        Ok(()) => {
+                            c.send_seq = next_seq; // 仅此成员推进
+                            delivered += 1;
+                            alive += 1;
+                        }
+                        Err(ErrorCode::WouldBlock) => alive += 1, // 计入 N 但不交付（不消耗 seq）
+                        // `Disconnected`（及未来变体）：对端已失效，视作不存在。
+                        Err(_) => dead.push(h),
                     }
-                    Err(ErrorCode::WouldBlock) => alive += 1, // 计入 N 但不交付
-                    // `Disconnected`（及未来变体）：对端已失效，视作不存在。
-                    Err(_) => dead.push(h),
-                },
+                }
                 // 句柄已失效（不应发生——conn_destroy 会摘除；防御性剪枝）。
                 _ => dead.push(h),
             }
@@ -634,31 +669,52 @@ pub struct Runtime {
     ev: EventLoop<RuntimeObjects>,
     /// loop 上下文：端点 + 连接对象表（由 `EventLoop` 在驱动时以 `&mut` 交给投递任务）。
     ctx: RuntimeObjects,
+    /// **挂钟**（事件时间戳，`iocomm_message.timestamp_ns` / wire `TS_SEND`）。与 `ev` 内的单调 `Clock`
+    /// **分轨**：挂钟可回拨、用于消息时间戳；单调钟计挂起、用于超时判定（架构 §6.5）。发送时会读取。
+    wall: Box<dyn WallClock>,
     tune: TuneConfig,
     alloc: &'static LabelAllocator,
 }
 
 impl Runtime {
-    /// 生产构造：`SystemClock` + 进程级 label 分配器。
+    /// 生产构造：`SystemClock` + `SystemWallClock` + 进程级 label 分配器。
     ///
     /// # Errors
     /// 见 [`new_inner`](Self::new_inner)：`INVALID_ARGUMENT` / `NOT_SUPPORTED`（Owned）/ `RESOURCE_EXHAUSTED`（标签耗尽）/ `INTERNAL`。
     pub fn new(config: RuntimeConfig) -> Result<Self, ErrorCode> {
-        Self::new_inner(config, Box::new(SystemClock), label::global())
+        Self::new_inner(
+            config,
+            Box::new(SystemClock),
+            Box::new(SystemWallClock),
+            label::global(),
+        )
     }
 
-    /// 注入时钟构造（测试用；§7 T2）。label 仍取进程级分配器。
+    /// 注入单调时钟构造（测试用；§7 T2）。挂钟取默认 [`SystemWallClock`]、label 仍取进程级分配器。
     ///
     /// # Errors
     /// 同 [`new`](Self::new)。
     pub fn with_clock(config: RuntimeConfig, clock: Box<dyn Clock>) -> Result<Self, ErrorCode> {
-        Self::new_inner(config, clock, label::global())
+        Self::new_inner(config, clock, Box::new(SystemWallClock), label::global())
     }
 
-    /// 注入时钟 + 分配器（私有；测试用独立分配器隔离全局 label 状态）。
+    /// 同时注入单调时钟与挂钟（测试用；§7 T2）——用于断言 `timestamp_ns` 随注入的挂钟推进。
+    ///
+    /// # Errors
+    /// 同 [`new`](Self::new)。
+    pub fn with_clocks(
+        config: RuntimeConfig,
+        clock: Box<dyn Clock>,
+        wall: Box<dyn WallClock>,
+    ) -> Result<Self, ErrorCode> {
+        Self::new_inner(config, clock, wall, label::global())
+    }
+
+    /// 注入单调时钟 + 挂钟 + 分配器（私有；测试用独立分配器隔离全局 label 状态）。
     fn new_inner(
         config: RuntimeConfig,
         clock: Box<dyn Clock>,
+        wall: Box<dyn WallClock>,
         alloc: &'static LabelAllocator,
     ) -> Result<Self, ErrorCode> {
         if config.driver_mode == DriverMode::Owned {
@@ -687,6 +743,7 @@ impl Runtime {
             shared,
             ev,
             ctx,
+            wall,
             tune,
             alloc,
         })
@@ -921,6 +978,7 @@ impl Runtime {
             owner_ep: Some(ep_owner),
             // 出站连接的入站消息永远由本连接的 conn_recv/conn_subscribe 消费（端点级接收只覆盖入站成员）。
             to_endpoint: false,
+            send_seq: 0,
         };
         let conn_h = self.ctx.objects.insert(Kind::Conn, Object::Conn(conn))?;
         self.ctx.recv_index.insert(out_recv_id, conn_h);
@@ -953,7 +1011,7 @@ impl Runtime {
     pub fn conn_subscribe(
         &mut self,
         conn: u64,
-        cb: impl Fn(Vec<u8>) + Send + 'static,
+        cb: impl Fn(Message) + Send + 'static,
     ) -> ErrorCode {
         if self.shared.state() == RuntimeState::Stopped {
             return ErrorCode::Closed;
@@ -974,7 +1032,8 @@ impl Runtime {
         ErrorCode::Ok
     }
 
-    /// 在连接上发送一条消息（inproc：写入**对端接收队列**，完成点 = 已写入，§5.1b）。
+    /// 在连接上发送一条消息（inproc：写入**对端接收队列**，完成点 = 已写入，§5.1b）。等价于
+    /// [`conn_send_with`](Self::conn_send_with) 传 `correlation_id = 0`。
     ///
     /// # Errors
     /// - `Closed`：Runtime 已 `Stopped`（§3.2.1 写操作封闭列举含 `conn_send`）；
@@ -983,37 +1042,78 @@ impl Runtime {
     /// - `WouldBlock`：对端接收队列已满（消息未写入、未丢，§5.1b；本增量不做发送队列暂存）；
     /// - `Disconnected`：对端连接已消失。
     pub fn conn_send(&mut self, conn: u64, payload: &[u8]) -> Result<(), ErrorCode> {
+        self.conn_send_with(conn, payload, 0)
+    }
+
+    /// 带相关 id 的连接发送。发送侧填写 `sequence`（per-conn 单调，成功才推进）/`timestamp_ns`（挂钟）/
+    /// `correlation_id`（透传）；`from`/`source_node` 留 0（由接收侧投递时填）。
+    ///
+    /// # Errors
+    /// 同 [`conn_send`](Self::conn_send)。
+    pub fn conn_send_with(
+        &mut self,
+        conn: u64,
+        payload: &[u8],
+        correlation_id: u64,
+    ) -> Result<(), ErrorCode> {
         if self.shared.state() == RuntimeState::Stopped {
             return Err(ErrorCode::Closed);
         }
         // 句柄校验先于长度校验（§3.2.1 / §9.3：句柄参数 → TOO_LARGE）。
-        let c = self.ctx.conn(conn)?;
-        if payload.len() as u64 > self.tune.max_message_size as u64 {
-            return Err(ErrorCode::TooLarge);
+        let max = self.tune.max_message_size as u64;
+        match self.ctx.objects.get_mut(conn, Kind::Conn) {
+            Ok(Object::Conn(c)) => {
+                if payload.len() as u64 > max {
+                    return Err(ErrorCode::TooLarge);
+                }
+                // next_seq = send_seq + 1；仅成功后才提交（失败/阻塞不推进，避免空洞）。
+                let next_seq = c.send_seq + 1;
+                let msg = Message {
+                    payload: payload.to_vec(),
+                    sequence: next_seq,
+                    timestamp_ns: self.wall.wall_ns(),
+                    correlation_id,
+                    from: 0,
+                    source_node: 0,
+                };
+                c.send.try_send(msg)?;
+                c.send_seq = next_seq;
+                Ok(())
+            }
+            // locate 已按 Kind 守卫（非 Conn → WrongKind），此臂实际不可达。
+            _ => Err(ErrorCode::StaleHandle),
         }
-        c.send.try_send(payload.to_vec())
     }
 
     /// 从连接拉取一条消息（与 `conn_subscribe` 二选一，§6.4）。
     ///
     /// # Returns
-    /// `Ok(Some(bytes))` 取到；`Ok(None)` 暂无消息。
+    /// `Ok(Some(msg))` 取到（`msg.from` = 本连接句柄、`msg.source_node` = 对端 node_id，均已填）；
+    /// `Ok(None)` 暂无消息。
     ///
     /// # Errors
     /// - `InvalidState`：该连接已 `conn_subscribe`，或已由端点级接收持有（`to_endpoint`，N-38）；
     /// - `Disconnected`：对端已消失且接收队列已排空；
     /// - `StaleHandle`：非 conn 句柄/已失效。
-    pub fn conn_recv(&mut self, conn: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
-        let c = self.ctx.conn(conn)?;
-        // 端点级持有（N-38）：消息进端点队列，连接级 recv 返 INVALID_STATE（不双投）。
-        if c.to_endpoint {
-            return Err(ErrorCode::InvalidState);
-        }
-        if c.recv_cb.is_some() {
-            return Err(ErrorCode::InvalidState);
-        }
-        match c.recv.try_recv() {
-            RecvOutcome::Item(m) => Ok(Some(m)),
+    pub fn conn_recv(&mut self, conn: u64) -> Result<Option<Message>, ErrorCode> {
+        let (item, peer_node_id) = {
+            let c = self.ctx.conn(conn)?;
+            // 端点级持有（N-38）：消息进端点队列，连接级 recv 返 INVALID_STATE（不双投）。
+            if c.to_endpoint {
+                return Err(ErrorCode::InvalidState);
+            }
+            if c.recv_cb.is_some() {
+                return Err(ErrorCode::InvalidState);
+            }
+            (c.recv.try_recv(), c.peer_node_id)
+        };
+        match item {
+            RecvOutcome::Item(mut m) => {
+                // 接收侧投递点填来源上下文。
+                m.from = conn;
+                m.source_node = peer_node_id;
+                Ok(Some(m))
+            }
             RecvOutcome::Empty => Ok(None),
             RecvOutcome::Disconnected => Err(ErrorCode::Disconnected),
             // `#[non_exhaustive]`：未来变体按「暂无」处理（保守）。
@@ -1022,6 +1122,7 @@ impl Runtime {
     }
 
     /// 端点发送（扇出到该端点全部**参与扇出的**成员连接：入站成员 + `ep_owner == ep` 的出站成员）。
+    /// 等价于 [`endpoint_send_with`](Self::endpoint_send_with) 传 `correlation_id = 0`。
     ///
     /// # Errors
     /// - `Closed`：Runtime 已 `Stopped`（§3.2.1 写操作封闭列举含 `endpoint_send`）；
@@ -1036,6 +1137,21 @@ impl Runtime {
         &mut self,
         ep: u64,
         payload: &[u8],
+        timeout_ms: u64,
+    ) -> Result<u32, ErrorCode> {
+        self.endpoint_send_with(ep, payload, 0, timeout_ms)
+    }
+
+    /// 带相关 id 的端点扇出。同一次调用只取一次挂钟 → 各成员共享同一 `timestamp_ns`（同批事件）；
+    /// 各成员各自分配自己的 per-conn `sequence`（成功才推进）。
+    ///
+    /// # Errors
+    /// 同 [`endpoint_send`](Self::endpoint_send)。
+    pub fn endpoint_send_with(
+        &mut self,
+        ep: u64,
+        payload: &[u8],
+        correlation_id: u64,
         _timeout_ms: u64,
     ) -> Result<u32, ErrorCode> {
         if self.shared.state() == RuntimeState::Stopped {
@@ -1049,7 +1165,9 @@ impl Runtime {
         if payload.len() as u64 > self.tune.max_message_size as u64 {
             return Err(ErrorCode::TooLarge);
         }
-        self.ctx.fan_out(ep, payload)
+        // 同批事件：一次采样挂钟，传给 fan_out 由各成员共享。
+        let timestamp_ns = self.wall.wall_ns();
+        self.ctx.fan_out(ep, payload, timestamp_ns, correlation_id)
     }
 
     /// 端点级拉取接收（§6.4 / FR-8.11）。**首次调用**启用该端点的端点级接收模式（幂等），此后交付的入站
@@ -1059,14 +1177,15 @@ impl Runtime {
     /// （对其用 `conn_recv`）。
     ///
     /// # Returns
-    /// `Ok(Some(bytes))` 取到一条；`Ok(None)` 端点无成员或当前无可取消息。
+    /// `Ok(Some(msg))` 取到一条（`msg.from` = 来源成员连接句柄、`msg.source_node` = 对端 node_id，均已填）；
+    /// `Ok(None)` 端点无成员或当前无可取消息。
     ///
     /// # Errors
     /// - `StaleHandle`：`ep` 非本 Runtime 存活端点；
     /// - `InvalidState`：该端点已启用**推送**（`endpoint_subscribe`）——同一端点推送/拉取二选一（§6.4）。
     ///
     /// `endpoint_recv` 属只读白名单（§3.2.1 :210），Stopped 下**不**返回 `Closed`（用于排空）。
-    pub fn endpoint_recv(&mut self, ep: u64) -> Result<Option<Vec<u8>>, ErrorCode> {
+    pub fn endpoint_recv(&mut self, ep: u64) -> Result<Option<Message>, ErrorCode> {
         self.ctx
             .objects
             .get(ep, Kind::Endpoint)
@@ -1086,7 +1205,12 @@ impl Runtime {
             if let Ok(Object::Conn(c)) = self.ctx.objects.get(h, Kind::Conn) {
                 if c.to_endpoint && c.recv_cb.is_none() {
                     match c.recv.try_recv() {
-                        RecvOutcome::Item(m) => return Ok(Some(m)),
+                        RecvOutcome::Item(mut m) => {
+                            // 接收侧投递点填来源上下文（循环变量 h 即该消息来源连接）。
+                            m.from = h;
+                            m.source_node = c.peer_node_id;
+                            return Ok(Some(m));
+                        }
                         RecvOutcome::Empty => continue,
                         // 本增量不剪枝、不实现排空窗口：断开成员静默跳过（残留已随通道丢弃）。
                         RecvOutcome::Disconnected => continue,
@@ -1116,7 +1240,7 @@ impl Runtime {
     pub fn endpoint_subscribe(
         &mut self,
         ep: u64,
-        on_msg: impl Fn(Vec<u8>) + Send + 'static,
+        on_msg: impl Fn(Message) + Send + 'static,
     ) -> ErrorCode {
         if self.shared.state() == RuntimeState::Stopped {
             return ErrorCode::Closed;
@@ -1400,7 +1524,34 @@ mod tests {
     }
 
     fn make(config: RuntimeConfig, alloc: &'static LabelAllocator) -> Result<Runtime, ErrorCode> {
-        Runtime::new_inner(config, Box::new(SystemClock), alloc)
+        Runtime::new_inner(
+            config,
+            Box::new(SystemClock),
+            Box::new(SystemWallClock),
+            alloc,
+        )
+    }
+
+    /// 同 [`make`]，但注入指定挂钟（用于断言 `timestamp_ns` 随注入的挂钟推进，§7 T2）。
+    fn make_with_wall(
+        config: RuntimeConfig,
+        wall: Box<dyn WallClock>,
+        alloc: &'static LabelAllocator,
+    ) -> Result<Runtime, ErrorCode> {
+        Runtime::new_inner(config, Box::new(SystemClock), wall, alloc)
+    }
+
+    /// 仅取消息 payload（测试辅助：多数断言只关心字节）。
+    fn body(m: &Message) -> &[u8] {
+        &m.payload
+    }
+
+    /// 从 `Result<Option<Message>, _>` 取出 `Some(payload)` 用于比较；非 `Some` 时返回可读 panic。
+    fn payload_of(r: Result<Option<Message>, ErrorCode>) -> Vec<u8> {
+        match r {
+            Ok(Some(m)) => m.payload,
+            other => panic!("期望 Ok(Some(_))，实为 {:?}", other.err()),
+        }
     }
 
     fn valid() -> RuntimeConfig {
@@ -1978,13 +2129,13 @@ mod tests {
         let got_in = Arc::new(Mutex::new(None::<Vec<u8>>));
         let got_in2 = Arc::clone(&got_in);
         assert_eq!(
-            rt.conn_subscribe(inp, move |m| *got_in2.lock().unwrap() = Some(m)),
+            rt.conn_subscribe(inp, move |m| *got_in2.lock().unwrap() = Some(m.payload)),
             ErrorCode::Ok
         );
         let got_out = Arc::new(Mutex::new(None::<Vec<u8>>));
         let got_out2 = Arc::clone(&got_out);
         assert_eq!(
-            rt.conn_subscribe(out, move |m| *got_out2.lock().unwrap() = Some(m)),
+            rt.conn_subscribe(out, move |m| *got_out2.lock().unwrap() = Some(m.payload)),
             ErrorCode::Ok
         );
         rt.conn_send(out, b"hello").unwrap();
@@ -1994,6 +2145,291 @@ mod tests {
         });
         assert_eq!(got_in.lock().unwrap().as_deref(), Some(&b"hello"[..]));
         assert_eq!(got_out.lock().unwrap().as_deref(), Some(&b"world"[..]));
+    }
+
+    // ── 消息信封元数据（Message: sequence / timestamp_ns / correlation_id / from / source_node）──
+    // 测试设计（test-author）：
+    // - CONTRACT（wire-format §3 / c-abi §6.3）：sequence per-conn 单调从 1 起、重连重置；
+    //   timestamp_ns 取**挂钟**（非单调钟）；correlation_id 透传；from/source_node 接收侧投递点填；
+    //   source_node == 发送方 node_id（inproc 经 peer_node_id）；扇出 WouldBlock 成员不消耗 seq（无空洞）。
+
+    #[test]
+    fn message_sequence_advances_per_conn_and_from_source_node_set() {
+        // 本 Runtime 自连：from = 接收侧连接句柄、source_node = 自身 node_id（自连对端即本 Runtime）。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let node = rt.node_id();
+        let (out, inp) = self_connected(&mut rt, &uniq("meta"));
+        // inp 是 B 侧入站连接；从 out 发出的消息到达 inp 的接收队列，conn_recv(inp) 取出。
+        rt.conn_send(out, b"a").unwrap();
+        rt.conn_send(out, b"b").unwrap();
+        let m1 = rt.conn_recv(inp).unwrap().unwrap();
+        let m2 = rt.conn_recv(inp).unwrap().unwrap();
+        assert_eq!(
+            (body(&m1), m1.sequence),
+            (b"a".as_ref(), 1),
+            "第 1 条 sequence=1"
+        );
+        assert_eq!(
+            (body(&m2), m2.sequence),
+            (b"b".as_ref(), 2),
+            "第 2 条 sequence=2"
+        );
+        assert_eq!(m1.from, inp, "from = 接收侧连接句柄");
+        assert_eq!(
+            m1.source_node, node,
+            "source_node = 发送方 node_id（自连即本 Runtime）"
+        );
+        assert_eq!(m2.from, inp);
+        assert_eq!(m2.source_node, node);
+    }
+
+    #[test]
+    fn message_sequence_resets_on_new_connection() {
+        // per-connection sequence：两条独立连接各自从 1 起计数（互不影响）——证明序号是 per-conn 而非全局。
+        // 两条连接须在首次 run_once 前都建好（connect 在 loop 线程上 → WouldDeadlock）。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr1 = uniq("reset1");
+        let addr2 = uniq("reset2");
+        // 端点 1：监听 + accept + connect（self_connected 内部 connect 后即 drive_until，故第二套不能用 self_connected —
+        // 那把 loop 线程定住后再 connect 会 WouldDeadlock。故两套 connect 都先于任何 driving）。
+        let b1 = rt
+            .endpoint_create(&inproc_cfg(&uniq("svc1"), &addr1))
+            .unwrap();
+        let b2 = rt
+            .endpoint_create(&inproc_cfg(&uniq("svc2"), &addr2))
+            .unwrap();
+        let inb1 = Arc::new(Mutex::new(None::<u64>));
+        let inb2 = Arc::new(Mutex::new(None::<u64>));
+        {
+            let s = Arc::clone(&inb1);
+            rt.endpoint_accept(b1, move |_l, c, _p| *s.lock().unwrap() = Some(c));
+        }
+        {
+            let s = Arc::clone(&inb2);
+            rt.endpoint_accept(b2, move |_l, c, _p| *s.lock().unwrap() = Some(c));
+        }
+        let o1 = rt.endpoint_create(&ep_cfg(&uniq("o1"))).unwrap();
+        let o2 = rt.endpoint_create(&ep_cfg(&uniq("o2"))).unwrap();
+        let out1 = rt.connect(o1, "inproc", &addr1, 0).unwrap();
+        let out2 = rt.connect(o2, "inproc", &addr2, 0).unwrap();
+        drive_until(&mut rt, || {
+            inb1.lock().unwrap().is_some() && inb2.lock().unwrap().is_some()
+        });
+        let inp1 = inb1.lock().unwrap().unwrap();
+        let inp2 = inb2.lock().unwrap().unwrap();
+        // 各发两条：两条连接各自 sequence 1,2（per-conn）。
+        rt.conn_send(out1, b"a1").unwrap();
+        rt.conn_send(out1, b"a2").unwrap();
+        rt.conn_send(out2, b"b1").unwrap();
+        assert_eq!(rt.conn_recv(inp1).unwrap().unwrap().sequence, 1);
+        assert_eq!(rt.conn_recv(inp1).unwrap().unwrap().sequence, 2);
+        assert_eq!(
+            rt.conn_recv(inp2).unwrap().unwrap().sequence,
+            1,
+            "另一条连接 sequence 独立，从 1 起"
+        );
+    }
+
+    #[test]
+    fn message_timestamp_tracks_injected_wall_clock() {
+        // 注入 FakeWall：timestamp_ns 取挂钟原值、随推进变化（证明取的是挂钟，而非 EventLoop 的单调 Clock）。
+        // FakeWall 为 AtomicU64（Send+Sync）；`Arc<FakeWall>: WallClock`，故一份 `Box` 注入、一份留测试侧推进。
+        let wall = Arc::new(iocomm_core::clock::FakeWall::new(1_000_000));
+        let mut rt = make_with_wall(valid(), Box::new(Arc::clone(&wall)), leak_alloc()).unwrap();
+        let (out, inp) = self_connected(&mut rt, &uniq("ts"));
+        rt.conn_send(out, b"a").unwrap();
+        let m1 = rt.conn_recv(inp).unwrap().unwrap();
+        assert_eq!(m1.timestamp_ns, 1_000_000, "取注入挂钟原值");
+        wall.advance(500);
+        rt.conn_send(out, b"b").unwrap();
+        let m2 = rt.conn_recv(inp).unwrap().unwrap();
+        assert_eq!(m2.timestamp_ns, 1_000_500, "随挂钟推进");
+    }
+
+    #[test]
+    fn message_correlation_id_passthrough() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (out, inp) = self_connected(&mut rt, &uniq("corr"));
+        rt.conn_send_with(out, b"a", 42).unwrap();
+        assert_eq!(rt.conn_recv(inp).unwrap().unwrap().correlation_id, 42);
+        // 旧 conn_send = correlation_id 0。
+        rt.conn_send(out, b"b").unwrap();
+        assert_eq!(rt.conn_recv(inp).unwrap().unwrap().correlation_id, 0);
+    }
+
+    #[test]
+    fn message_endpoint_send_with_correlation_fanout() {
+        // endpoint_send_with 扇出：correlation_id 原样透传到**每个**成员的接收侧；同批共享同一 timestamp。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (_b, _o1, _o2, out1, out2, _in1, _in2) = two_member_setup(&mut rt);
+        // 从端点 B 扇出（两入站成员 → 各自对端 out1/out2）。
+        assert_eq!(rt.endpoint_send_with(_b, b"fan", 99, 0), Ok(2));
+        let r1 = rt.conn_recv(out1).unwrap().unwrap();
+        let r2 = rt.conn_recv(out2).unwrap().unwrap();
+        assert_eq!(r1.correlation_id, 99, "成员 1 收到 correlation");
+        assert_eq!(r2.correlation_id, 99, "成员 2 收到 correlation");
+        assert_eq!(
+            r1.timestamp_ns, r2.timestamp_ns,
+            "同批共享同一 timestamp（一次采样）"
+        );
+        // 旧 endpoint_send = correlation_id 0。
+        assert_eq!(rt.endpoint_send(_b, b"fan2", 0), Ok(2));
+        assert_eq!(rt.conn_recv(out1).unwrap().unwrap().correlation_id, 0);
+        assert_eq!(rt.conn_recv(out2).unwrap().unwrap().correlation_id, 0);
+    }
+
+    #[test]
+    fn message_endpoint_recv_fills_from_per_member() {
+        // endpoint_recv 聚合多成员：每条 from == 来源成员连接句柄（消除来源丢失）、source_node == 对端 node_id。
+        // **跨 Runtime**（发送方 node_id=7、接收方 node_id=1）以真正区分「填对端」与「误填本端」自证。
+        // 须**先**启用端点级拉取再 connect（首次 endpoint_recv 调用启用 ep_recv_mode；否则路由冻结到连接队列，N-38）。
+        let alloc = leak_alloc();
+        let addr = uniq("erecv");
+        // 接收方 Runtime（node_id=1，默认）在子线程驱动。
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (res_tx, res_rx) = mpsc::channel::<Vec<Message>>();
+        let addr_b = addr.clone();
+        let b_thread = thread::spawn(move || {
+            let mut b = make(valid(), alloc).unwrap(); // node_id = 1
+            let bep = b.endpoint_create(&inproc_cfg(&uniq("B"), &addr_b)).unwrap();
+            // 启用端点级拉取（先于 connect）。
+            assert_eq!(b.endpoint_recv(bep), Ok(None));
+            ready_tx.send(()).unwrap();
+            // 驱动直到取满 2 条（来源由不同 owner 连接发出）。
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                let _ = b.run_once(20);
+                while let Ok(Some(m)) = b.endpoint_recv(bep) {
+                    got.push(m);
+                    if got.len() >= 2 {
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "B 取端点消息超时");
+            }
+            let _ = res_tx.send(got);
+        });
+        ready_rx.recv().unwrap(); // B 已监听并启用端点级接收
+
+        // 发送方 Runtime（node_id=7）在主线程。
+        let mut sender = {
+            let mut c = valid();
+            c.node_id = 7;
+            make(c, alloc).unwrap()
+        };
+        let o1 = sender.endpoint_create(&ep_cfg(&uniq("o1"))).unwrap();
+        let o2 = sender.endpoint_create(&ep_cfg(&uniq("o2"))).unwrap();
+        let out1 = sender.connect(o1, "inproc", &addr, 0).unwrap();
+        let out2 = sender.connect(o2, "inproc", &addr, 0).unwrap();
+        sender.conn_send(out1, b"from1").unwrap();
+        sender.conn_send(out2, b"from2").unwrap();
+        let got = res_rx.recv().unwrap();
+        b_thread.join().unwrap();
+
+        // 每条 source_node == 发送方 node_id(7)，**非**接收方 node_id(1)——区分度证明。
+        assert_eq!(got.len(), 2);
+        for m in &got {
+            assert_eq!(
+                m.source_node, 7,
+                "source_node = 发送方 node_id(7)，非接收方(1)"
+            );
+            assert_ne!(m.from, 0, "from 已填（非 0 占位）");
+        }
+        assert_ne!(got[0].from, got[1].from, "两条来自不同成员 → from 不同");
+    }
+
+    #[test]
+    fn facade_push_callback_fills_from_and_source_node() {
+        // 连接级推送：回调收到的 Message.from == 该连接句柄、source_node == 对端 node_id。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let node = rt.node_id();
+        let (out, inp) = self_connected(&mut rt, &uniq("push"));
+        let got = Arc::new(Mutex::new(None::<Message>));
+        let g = Arc::clone(&got);
+        assert_eq!(
+            rt.conn_subscribe(inp, move |m| *g.lock().unwrap() = Some(m)),
+            ErrorCode::Ok
+        );
+        rt.conn_send(out, b"hi").unwrap();
+        drive_until(&mut rt, || got.lock().unwrap().is_some());
+        let m = got.lock().unwrap().clone().unwrap();
+        assert_eq!(m.payload, b"hi".to_vec());
+        assert_eq!(m.from, inp, "推送回调 from = 接收侧连接句柄");
+        assert_eq!(m.source_node, node);
+    }
+
+    #[test]
+    fn facade_endpoint_push_callback_fills_from() {
+        // 端点级推送（iocomm_subscribe 路径）：回调收到的 from == 来源成员连接句柄（C 回调 (ep,msg) 拿不到 conn，
+        // 故必须由 Message.from 携带）。须**先**启用端点级接收再 connect（否则路由冻结到连接队列，N-38）。
+        // accept 回调与 endpoint_subscribe 正交（N-37），用于捕获入站成员句柄做对照。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("epush");
+        let b = rt.endpoint_create(&inproc_cfg(&uniq("B"), &addr)).unwrap();
+        let inbound = Arc::new(Mutex::new(Vec::<u64>::new()));
+        {
+            let s = Arc::clone(&inbound);
+            rt.endpoint_accept(b, move |_l, c, _p| s.lock().unwrap().push(c));
+        }
+        let got = Arc::new(Mutex::new(Vec::<Message>::new()));
+        {
+            let g = Arc::clone(&got);
+            assert_eq!(
+                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m)),
+                ErrorCode::Ok
+            );
+        }
+        let o1 = rt.endpoint_create(&ep_cfg(&uniq("o1"))).unwrap();
+        let o2 = rt.endpoint_create(&ep_cfg(&uniq("o2"))).unwrap();
+        let out1 = rt.connect(o1, "inproc", &addr, 0).unwrap();
+        let out2 = rt.connect(o2, "inproc", &addr, 0).unwrap();
+        drive_until(&mut rt, || inbound.lock().unwrap().len() == 2);
+        let members = inbound.lock().unwrap().clone();
+        rt.conn_send(out1, b"p1").unwrap();
+        rt.conn_send(out2, b"p2").unwrap();
+        drive_until(&mut rt, || got.lock().unwrap().len() == 2);
+        let v = got.lock().unwrap().clone();
+        for m in &v {
+            // from 必须落在捕获的入站成员句柄中（成员序不定，故只断言「是合法成员之一」）。
+            assert!(
+                members.contains(&m.from),
+                "端点级推送 from={} 应为某入站成员句柄（{:?}）",
+                m.from,
+                members
+            );
+            // source_node 也须被填：自连时 == 本 Runtime node_id。
+            assert_eq!(
+                m.source_node,
+                rt.node_id(),
+                "端点级推送 source_node = 对端 node_id"
+            );
+        }
+        assert_ne!(v[0].from, v[1].from, "两条来自不同成员 → from 不同");
+        let _ = (out1, out2);
+    }
+
+    #[test]
+    fn fanout_wouldblock_member_does_not_consume_sequence() {
+        // 扇出部分失败：某成员接收队列满（WouldBlock）时不消耗其 seq → 后续成功消息序号连续（无空洞）。
+        let mut c = valid();
+        c.tune.recv_queue_max = 1; // 每成员接收队列容量 1
+        let mut rt = make(c, leak_alloc()).unwrap();
+        let (b, _o1, _o2, out1, _out2, in1, _in2) = two_member_setup(&mut rt);
+        // 首轮：两成员各成功 1 条（序列 1）。
+        assert_eq!(rt.endpoint_send(b, b"a", 0), Ok(2));
+        // 次轮：两成员均已满 → WouldBlock（不交付、不消耗 seq）。
+        assert_eq!(rt.endpoint_send(b, b"b", 0), Err(ErrorCode::WouldBlock));
+        // 取空 out1（in1 侧队列空出来），再发 → 仅 out1 成功（Ok(1)），其 seq 应为 2（非 3——"b" 未消耗）。
+        assert_eq!(payload_of(rt.conn_recv(out1)), b"a".to_vec()); // 首条 "a" (seq 1)
+        assert_eq!(rt.endpoint_send(b, b"c", 0), Ok(1));
+        let m = rt.conn_recv(out1).unwrap().unwrap();
+        assert_eq!(m.payload, b"c".to_vec());
+        assert_eq!(
+            m.sequence, 2,
+            "WouldBlock 的 'b' 未消耗 out1 的 seq → 'c' 为 2，无空洞"
+        );
+        let _ = in1;
     }
 
     #[test]
@@ -2007,7 +2443,7 @@ mod tests {
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let got2 = Arc::clone(&got);
         assert_eq!(
-            rt.conn_subscribe(inp, move |m| got2.lock().unwrap().push(m)),
+            rt.conn_subscribe(inp, move |m| got2.lock().unwrap().push(m.payload)),
             ErrorCode::Ok
         );
         assert!(rt.conn_send(out, b"a").is_ok());
@@ -2086,7 +2522,7 @@ mod tests {
         // 销毁 inp（该连接的 send 端）→ 对 out 而言其 sender 已全部消失。
         assert_eq!(rt.conn_destroy(inp), ErrorCode::Ok);
         // out 先排空残留，再 Disconnected。
-        assert_eq!(rt.conn_recv(out), Ok(Some(b"x".to_vec())));
+        assert_eq!(payload_of(rt.conn_recv(out)), b"x".to_vec());
         assert_eq!(rt.conn_recv(out), Err(ErrorCode::Disconnected));
     }
 
@@ -2125,7 +2561,7 @@ mod tests {
                         inp = Some(c);
                         let g = Arc::clone(&got);
                         b.conn_subscribe(c, move |m| {
-                            *g.lock().unwrap() = Some((m, thread::current().id()))
+                            *g.lock().unwrap() = Some((m.payload, thread::current().id()))
                         });
                     }
                 }
@@ -2151,7 +2587,7 @@ mod tests {
         {
             let g = Arc::clone(&a_got);
             a.conn_subscribe(out, move |m| {
-                *g.lock().unwrap() = Some((m, thread::current().id()))
+                *g.lock().unwrap() = Some((m.payload, thread::current().id()))
             });
         }
         a.conn_send(out, b"hello").unwrap();
@@ -2238,11 +2674,11 @@ mod tests {
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
             let g = Arc::clone(&got);
-            rt.conn_subscribe(out1, move |m| g.lock().unwrap().push(m));
+            rt.conn_subscribe(out1, move |m| g.lock().unwrap().push(m.payload));
         }
         {
             let g = Arc::clone(&got);
-            rt.conn_subscribe(out2, move |m| g.lock().unwrap().push(m));
+            rt.conn_subscribe(out2, move |m| g.lock().unwrap().push(m.payload));
         }
         assert_eq!(rt.endpoint_send(b, b"x", 0), Ok(2), "两成员全交付");
         drive_until(&mut rt, || got.lock().unwrap().len() == 2);
@@ -2257,11 +2693,11 @@ mod tests {
         let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         {
             let g = Arc::clone(&got);
-            rt.conn_subscribe(in1, move |m| g.lock().unwrap().push(m));
+            rt.conn_subscribe(in1, move |m| g.lock().unwrap().push(m.payload));
         }
         {
             let g = Arc::clone(&got);
-            rt.conn_subscribe(in2, move |m| g.lock().unwrap().push(m));
+            rt.conn_subscribe(in2, move |m| g.lock().unwrap().push(m.payload));
         }
         assert_eq!(rt.endpoint_send(owner1, b"z", 0), Ok(1));
         drive_until(&mut rt, || got.lock().unwrap().len() == 1);
@@ -2298,7 +2734,7 @@ mod tests {
             Err(ErrorCode::WouldBlock),
             "两成员全满"
         );
-        assert_eq!(rt.conn_recv(out1), Ok(Some(b"a".to_vec())), "取空其一");
+        assert_eq!(payload_of(rt.conn_recv(out1)), b"a".to_vec(), "取空其一");
         assert_eq!(rt.endpoint_send(b, b"c", 0), Ok(1), "部分成功");
     }
 
@@ -2421,7 +2857,7 @@ mod tests {
     fn rt_gather(rt: &mut Runtime, ep: u64) -> Vec<Vec<u8>> {
         let mut v = Vec::new();
         while let Ok(Some(m)) = rt.endpoint_recv(ep) {
-            v.push(m);
+            v.push(m.payload);
         }
         v
     }
@@ -2483,8 +2919,8 @@ mod tests {
         // 连接①的路由不变：对端发 → in1 的连接队列 conn_recv 仍可取（inproc 直投，无需驱动）。
         a.conn_send(out1, b"old").unwrap();
         assert_eq!(
-            b.conn_recv(in1),
-            Ok(Some(b"old".to_vec())),
+            payload_of(b.conn_recv(in1)),
+            b"old".to_vec(),
             "旧连接路由冻结到连接队列"
         );
         // 连接②：B 已启用 → 新交付成员路由到端点。
@@ -2618,7 +3054,7 @@ mod tests {
         {
             let g = Arc::clone(&got);
             assert_eq!(
-                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m)),
+                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m.payload)),
                 ErrorCode::Ok
             );
         }
@@ -2679,7 +3115,7 @@ mod tests {
         {
             let g = Arc::clone(&got);
             assert_eq!(
-                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m)),
+                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m.payload)),
                 ErrorCode::Ok
             );
         }
@@ -2723,7 +3159,7 @@ mod tests {
         {
             let g = Arc::clone(&got);
             assert_eq!(
-                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m)),
+                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m.payload)),
                 ErrorCode::Ok
             );
         }
@@ -2755,7 +3191,7 @@ mod tests {
         {
             let g = Arc::clone(&got);
             assert_eq!(
-                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m)),
+                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m.payload)),
                 ErrorCode::Ok
             );
         }
@@ -2791,7 +3227,7 @@ mod tests {
         {
             let g = Arc::clone(&got);
             assert_eq!(
-                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m)),
+                rt.endpoint_subscribe(b, move |m| g.lock().unwrap().push(m.payload)),
                 ErrorCode::Ok
             );
         }
@@ -2869,7 +3305,7 @@ mod tests {
         {
             let n = Arc::clone(&new);
             assert_eq!(
-                rt.endpoint_subscribe(b, move |m| n.lock().unwrap().push(m)),
+                rt.endpoint_subscribe(b, move |m| n.lock().unwrap().push(m.payload)),
                 ErrorCode::Ok
             );
         }

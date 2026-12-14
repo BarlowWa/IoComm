@@ -36,7 +36,7 @@
 
 | Crate | 职责 | 依赖 |
 |---|---|---|
-| `iocomm-core` | 事件循环、计时器、缓冲、句柄表、错误码 | `mio ≥ 0.7.6`（Windows 命名管道需 `os-ext` feature；下限理由见[平台支持 §2.3](platform-support.md)，2026-11-24 固化，N-88） |
+| `iocomm-core` | 事件循环、计时器、缓冲、句柄表、错误码；**共享消息信封类型 `Message`**（门面 + transport 共用的传输无关消息值类型，非线格式帧） | `mio ≥ 0.7.6`（Windows 命名管道需 `os-ext` feature；下限理由见[平台支持 §2.3](platform-support.md)，2026-11-24 固化，N-88） |
 | `iocomm-net` | 传输抽象 trait（`Transport` / `Listener` / `Conn`）+ 地址模型 | `core` |
 | `iocomm-transport` | 传输实现（tcp / unix / pipe / inproc；udp 为 v1.1）。Windows 管道优先用 `mio::windows::NamedPipe`，自研为备选。地址解析可直接用 `socket2`（ADR-001 依赖清单） | `core`, `net` |
 | `iocomm-discovery` | 发现策略 trait + 实现（可复用 `net` 的 socket 封装） | `core`, `net` |

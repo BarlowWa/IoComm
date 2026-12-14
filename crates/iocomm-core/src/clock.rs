@@ -65,6 +65,86 @@ impl Clock for FakeClock {
     }
 }
 
+// ───────────────────────────── 挂钟源（事件时间戳，架构 §6.5） ─────────────────────────────
+
+/// **挂钟**抽象：返回自 UNIX 纪元（1970-01-01T00:00:00Z）起的纳秒数。
+///
+/// **用途严格限定（§6.5 硬约束）**：**仅**用于**事件时间戳 / 日志**（如 `iocomm_message.timestamp_ns`，
+/// 即线格式 `TS_SEND`）。**禁止**用于超时 / 心跳 / RTT / 退避等一切**时间差判定**——那些必须走
+/// [`Clock`]（计挂起的系统单调时钟）。二者语义相反：挂钟可被系统回拨、跨重启不连续；单调钟计挂起、永不倒退。
+///
+/// 与 [`Clock`] 分开（不复用）是刻意的：把单调原值填进「事件时间（挂钟）」字段是语义错误。
+pub trait WallClock {
+    /// 当前挂钟时间（纳秒，自 UNIX 纪元起）。**可能回拨**（NTP 校时等），调用方不得据此算时间差做超时。
+    fn wall_ns(&self) -> u64;
+}
+
+/// 生产挂钟：`SystemTime` 距 UNIX 纪元的纳秒数。
+///
+/// 早于 1970（`duration_since` 返回 `Err`）时**取 0**——不 panic、不溢出；正常路径
+/// `secs*1e9 + subsec_nanos`。**不**照搬单调钟的「失败取 max 保单调」逻辑：挂钟本就可能被回拨，不应卡住。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemWallClock;
+
+impl WallClock for SystemWallClock {
+    #[inline]
+    fn wall_ns(&self) -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(d) => d
+                .as_secs()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(d.subsec_nanos() as u64),
+            // 系统时间早于 1970：退化为 0（契约上不应发生；防御性处理，不 panic）。
+            Err(_) => 0,
+        }
+    }
+}
+
+/// 测试挂钟：可从任意初值构造、手动推进 / 任意设置（可倒退，模拟 NTP 校时）。
+///
+/// 用 `AtomicU64`（`Send + Sync`）——便于以 `Box<dyn WallClock>` 注入 `Runtime` 并在测试侧保留一个
+/// 共享克隆推进时间。
+#[derive(Debug)]
+pub struct FakeWall {
+    now: std::sync::atomic::AtomicU64,
+}
+
+impl FakeWall {
+    /// 从给定初值构造（纳秒，自 UNIX 纪元）。
+    pub fn new(start_ns: u64) -> Self {
+        Self {
+            now: std::sync::atomic::AtomicU64::new(start_ns),
+        }
+    }
+
+    /// 前进 `delta_ns`。
+    pub fn advance(&self, delta_ns: u64) {
+        use std::sync::atomic::Ordering;
+        self.now.fetch_add(delta_ns, Ordering::Relaxed);
+    }
+
+    /// 设为绝对值（挂钟**允许倒退**——用于模拟系统校时；与 [`FakeClock::set`] 的「保单调」不同）。
+    pub fn set(&self, abs_ns: u64) {
+        self.now.store(abs_ns, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl WallClock for FakeWall {
+    fn wall_ns(&self) -> u64 {
+        self.now.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// `Arc<FakeWall>` 也是 `WallClock`：便于测试把**同一个**假挂钟（共享同一实例）「一份 `Box` 注入 Runtime、
+/// 另一份留在测试侧推进」——两处观测的是同一 `AtomicU64`。
+impl WallClock for std::sync::Arc<FakeWall> {
+    fn wall_ns(&self) -> u64 {
+        // 解引用到 FakeWall 的 impl（避免递归）。
+        FakeWall::wall_ns(self.as_ref())
+    }
+}
+
 // ───────────────────────────── 生产时钟的平台绑定（§6.5） ─────────────────────────────
 #[cfg(target_os = "linux")]
 mod platform {
@@ -447,5 +527,36 @@ mod clock_tests {
         let a = c.now_ns();
         let b = c.now_ns();
         assert!(b >= a);
+    }
+}
+
+#[cfg(test)]
+mod wall_tests {
+    //! 测试设计（test-author）：
+    //! - CONTRACT：`FakeWall` 可前进 / 任意设置（**允许倒退**，模拟 NTP 校时）；`SystemWallClock` 返回非负、
+    //!   多次调用非严格递增（挂钟不保证单调，只验证不 panic / 不溢出）。
+    use super::*;
+
+    #[test]
+    fn fake_wall_advance_and_reset_backwards() {
+        let w = FakeWall::new(1_000);
+        assert_eq!(w.wall_ns(), 1_000);
+        w.advance(500);
+        assert_eq!(w.wall_ns(), 1_500);
+        // 挂钟允许倒退（与单调 FakeClock 的「set 取 max」不同）。
+        w.set(200);
+        assert_eq!(w.wall_ns(), 200);
+    }
+
+    #[test]
+    fn system_wall_clock_non_panicking_and_plausible() {
+        let w = SystemWallClock;
+        // 挂钟原值应是纳秒量级、远晚于 1970——宽区间，仅筛掉「返回 0 / 秒当纳秒 / 明显偏移」。
+        // （u64 装不下 3000 年的纳秒，故上界不按年份设；只验证「非 0 且远超 1 秒」。）
+        let a = w.wall_ns();
+        assert!(
+            a > 1_000_000_000,
+            "应是非 0 的纳秒量级（>1s，排除返回 0/秒级错误）"
+        );
     }
 }

@@ -99,8 +99,25 @@ mod tests {
     use super::*;
     use crate::inproc::channel::RecvOutcome;
     use crate::inproc::name_table::InprocNameTable;
+    use iocomm_core::message::Message;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// 仅带 payload 的信封（通道层不关心元数据）。
+    fn msg(payload: impl Into<Vec<u8>>) -> Message {
+        Message {
+            payload: payload.into(),
+            ..Message::default()
+        }
+    }
+
+    /// 从 `RecvOutcome` 取出 payload（仅 `Item`）。
+    fn recv_payload(o: RecvOutcome) -> Vec<u8> {
+        match o {
+            RecvOutcome::Item(m) => m.payload,
+            other => panic!("期望 Item，实为 {other:?}"),
+        }
+    }
 
     fn cap(n: usize) -> Capacity {
         Capacity {
@@ -125,8 +142,8 @@ mod tests {
         let (out, inp) = pair(cap(8), cap(8), w_out, w_in);
 
         // 出站 → 入站。
-        out.send.try_send(b"hello".to_vec()).unwrap();
-        assert_eq!(inp.recv.try_recv(), RecvOutcome::Item(b"hello".to_vec()));
+        out.send.try_send(msg(b"hello".to_vec())).unwrap();
+        assert_eq!(recv_payload(inp.recv.try_recv()), b"hello".to_vec());
         assert_eq!(
             out_woken.load(Ordering::SeqCst),
             0,
@@ -135,8 +152,8 @@ mod tests {
         assert_eq!(in_woken.load(Ordering::SeqCst), 1, "应唤醒入站 Runtime");
 
         // 入站 → 出站（反方向隔离）。
-        inp.send.try_send(b"world".to_vec()).unwrap();
-        assert_eq!(out.recv.try_recv(), RecvOutcome::Item(b"world".to_vec()));
+        inp.send.try_send(msg(b"world".to_vec())).unwrap();
+        assert_eq!(recv_payload(out.recv.try_recv()), b"world".to_vec());
         assert_eq!(out_woken.load(Ordering::SeqCst), 1, "应唤醒出站 Runtime");
     }
 
@@ -146,9 +163,9 @@ mod tests {
         let (w_out, _) = waker();
         let (w_in, _) = waker();
         let (out, _inp) = pair(cap(8), cap(1), w_out, w_in);
-        out.send.try_send(vec![1]).unwrap();
+        out.send.try_send(msg(vec![1])).unwrap();
         assert_eq!(
-            out.send.try_send(vec![2]),
+            out.send.try_send(msg(vec![2])),
             Err(iocomm_core::error::ErrorCode::WouldBlock)
         );
     }
@@ -164,7 +181,7 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 match inp.recv.try_recv() {
-                    RecvOutcome::Item(v) => return v,
+                    RecvOutcome::Item(m) => return m.payload,
                     RecvOutcome::Empty => {
                         assert!(std::time::Instant::now() <= deadline, "跨线程等待消息超时");
                         std::thread::yield_now();
@@ -173,7 +190,7 @@ mod tests {
                 }
             }
         });
-        out.send.try_send(b"cross".to_vec()).unwrap();
+        out.send.try_send(msg(b"cross".to_vec())).unwrap();
         assert_eq!(consumer.join().unwrap(), b"cross".to_vec());
     }
 
@@ -183,9 +200,9 @@ mod tests {
         let (w_out, _) = waker();
         let (w_in, _) = waker();
         let (_out, inp) = pair(cap(1), cap(8), w_out, w_in);
-        inp.send.try_send(vec![1]).unwrap();
+        inp.send.try_send(msg(vec![1])).unwrap();
         assert_eq!(
-            inp.send.try_send(vec![2]),
+            inp.send.try_send(msg(vec![2])),
             Err(iocomm_core::error::ErrorCode::WouldBlock)
         );
     }
@@ -195,15 +212,15 @@ mod tests {
         let (w1, _) = waker();
         let (w2, _) = waker();
         let (out, inp) = pair(cap(8), cap(8), w1, w2);
-        out.send.try_send(b"x".to_vec()).unwrap();
+        out.send.try_send(msg(b"x".to_vec())).unwrap();
         // 出站端整体消失（两半都 drop）。
         drop(out);
         // 入站端先排空，再观测断连。
-        assert_eq!(inp.recv.try_recv(), RecvOutcome::Item(b"x".to_vec()));
+        assert_eq!(recv_payload(inp.recv.try_recv()), b"x".to_vec());
         assert_eq!(inp.recv.try_recv(), RecvOutcome::Disconnected);
         // 入站端此时回发 → Disconnected。
         assert_eq!(
-            inp.send.try_send(vec![1]),
+            inp.send.try_send(msg(vec![1])),
             Err(iocomm_core::error::ErrorCode::Disconnected)
         );
     }

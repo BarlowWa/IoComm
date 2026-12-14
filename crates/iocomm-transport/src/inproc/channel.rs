@@ -29,6 +29,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use iocomm_core::error::ErrorCode;
+use iocomm_core::message::Message;
 
 /// 唤醒接收方 loop 的回调（属主 Runtime 注入，生产上包 [`RuntimeShared::wakeup`]）。
 ///
@@ -47,8 +48,8 @@ pub struct Capacity {
 }
 
 struct State {
-    queue: VecDeque<Vec<u8>>,
-    /// 当前已占用 payload 字节（与 `queue` 同步增减）。
+    queue: VecDeque<Message>,
+    /// 当前已占用 payload 字节（与 `queue` 同步增减）。信封标量头不计入（§6.0 字节预算指 payload）。
     bytes: u64,
     /// 发送端是否存活。仅有一个发送端（`ChannelSender` 不 `Clone`），故 drop 即置 false。
     sender_open: bool,
@@ -77,7 +78,7 @@ impl Inner {
 #[non_exhaustive]
 pub enum RecvOutcome {
     /// 取到一条消息（先进先出）。
-    Item(Vec<u8>),
+    Item(Message),
     /// 暂无消息（**不是**故障；manual 模式下对应「本轮无事可做」）。
     Empty,
     /// 发送端已全部消失，且队列已排空。此后不会再出现 `Item`。
@@ -111,13 +112,15 @@ impl fmt::Debug for ChannelReceiver {
 }
 
 impl ChannelSender {
-    /// 尝试投递一条 payload（已编解码的缓冲）。
+    /// 尝试投递一条消息（已编解码的信封）。
+    ///
+    /// 字节记账按 **`payload.len()`**（信封标量头不计入 `max_bytes`，§6.0 字节预算指 payload）。
     ///
     /// # Errors
     /// - [`ErrorCode::WouldBlock`]：接收队列已达条数或字节上限（§5.1b）——**消息未写入**，由发送队列按策略处理；
     /// - [`ErrorCode::Disconnected`]：接收端已消失。
-    pub fn try_send(&self, payload: Vec<u8>) -> Result<(), ErrorCode> {
-        let n = payload.len() as u64;
+    pub fn try_send(&self, msg: Message) -> Result<(), ErrorCode> {
+        let n = msg.payload.len() as u64;
         let was_empty = {
             let mut s = self.inner.lock();
             if !s.receiver_open {
@@ -132,7 +135,7 @@ impl ChannelSender {
                 return Err(ErrorCode::WouldBlock);
             }
             let was_empty = s.queue.is_empty();
-            s.queue.push_back(payload);
+            s.queue.push_back(msg);
             s.bytes = s.bytes.saturating_add(n);
             was_empty
         };
@@ -157,7 +160,7 @@ impl ChannelReceiver {
     pub fn try_recv(&self) -> RecvOutcome {
         let mut s = self.inner.lock();
         if let Some(item) = s.queue.pop_front() {
-            s.bytes = s.bytes.saturating_sub(item.len() as u64);
+            s.bytes = s.bytes.saturating_sub(item.payload.len() as u64);
             return RecvOutcome::Item(item);
         }
         if !s.sender_open {
@@ -237,6 +240,22 @@ mod tests {
         }
     }
 
+    /// 构造一条仅带 payload 的信封（元数据留 0——通道层不关心元数据）。
+    fn msg(payload: impl Into<Vec<u8>>) -> Message {
+        Message {
+            payload: payload.into(),
+            ..Message::default()
+        }
+    }
+
+    /// 从 `RecvOutcome` 取出 payload（仅 `Item`）。
+    fn payload(o: RecvOutcome) -> Vec<u8> {
+        match o {
+            RecvOutcome::Item(m) => m.payload,
+            other => panic!("期望 Item，实为 {other:?}"),
+        }
+    }
+
     #[test]
     fn empty_receiver_is_empty() {
         let (_tx, rx) = channel(cap(4, 1024), Arc::new(|| {}));
@@ -246,65 +265,65 @@ mod tests {
     #[test]
     fn send_then_recv_is_fifo() {
         let (tx, rx) = channel(cap(8, 1024), Arc::new(|| {}));
-        tx.try_send(b"a".to_vec()).unwrap();
-        tx.try_send(b"bb".to_vec()).unwrap();
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(b"a".to_vec()));
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(b"bb".to_vec()));
+        tx.try_send(msg(b"a".to_vec())).unwrap();
+        tx.try_send(msg(b"bb".to_vec())).unwrap();
+        assert_eq!(payload(rx.try_recv()), b"a".to_vec());
+        assert_eq!(payload(rx.try_recv()), b"bb".to_vec());
         assert_eq!(rx.try_recv(), RecvOutcome::Empty);
     }
 
     #[test]
     fn count_cap_returns_wouldblock_then_recovers() {
         let (tx, rx) = channel(cap(2, 1 << 20), Arc::new(|| {}));
-        tx.try_send(vec![1]).unwrap();
-        tx.try_send(vec![2]).unwrap();
+        tx.try_send(msg(vec![1])).unwrap();
+        tx.try_send(msg(vec![2])).unwrap();
         // 满：第三条被拒，且**未写入**（队列仍 2）。
-        assert_eq!(tx.try_send(vec![3]), Err(ErrorCode::WouldBlock));
+        assert_eq!(tx.try_send(msg(vec![3])), Err(ErrorCode::WouldBlock));
         assert_eq!(tx.queued(), 2);
         // 取出一条后有空位。
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(vec![1]));
-        tx.try_send(vec![4]).unwrap();
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(vec![2]));
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(vec![4]));
+        assert_eq!(payload(rx.try_recv()), vec![1]);
+        tx.try_send(msg(vec![4])).unwrap();
+        assert_eq!(payload(rx.try_recv()), vec![2]);
+        assert_eq!(payload(rx.try_recv()), vec![4]);
     }
 
     #[test]
     fn byte_cap_empty_accepts_one_then_rejects_when_nonempty() {
         // 字节上限 10：空队列无条件接受一条 100 字节（§6.0），此后非空时再发即拒。
         let (tx, rx) = channel(cap(16, 10), Arc::new(|| {}));
-        tx.try_send(vec![0u8; 100]).unwrap();
-        assert_eq!(tx.try_send(vec![0u8; 1]), Err(ErrorCode::WouldBlock));
+        tx.try_send(msg(vec![0u8; 100])).unwrap();
+        assert_eq!(tx.try_send(msg(vec![0u8; 1])), Err(ErrorCode::WouldBlock));
         // 取出（空）后又能再接受一条超大消息。
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(vec![0u8; 100]));
-        tx.try_send(vec![0u8; 50]).unwrap();
+        assert_eq!(payload(rx.try_recv()), vec![0u8; 100]);
+        tx.try_send(msg(vec![0u8; 50])).unwrap();
     }
 
     #[test]
     fn bytes_are_accounted_and_returned() {
         let (tx, rx) = channel(cap(16, 64), Arc::new(|| {}));
-        tx.try_send(vec![0u8; 20]).unwrap();
-        tx.try_send(vec![0u8; 20]).unwrap();
+        tx.try_send(msg(vec![0u8; 20])).unwrap();
+        tx.try_send(msg(vec![0u8; 20])).unwrap();
         assert_eq!(rx.queued_bytes(), 40);
         // 再加 20（合计 60 ≤ 64）可入；再加 10（70 > 64）被拒。
-        tx.try_send(vec![0u8; 20]).unwrap();
-        assert_eq!(tx.try_send(vec![0u8; 10]), Err(ErrorCode::WouldBlock));
+        tx.try_send(msg(vec![0u8; 20])).unwrap();
+        assert_eq!(tx.try_send(msg(vec![0u8; 10])), Err(ErrorCode::WouldBlock));
         // 取出一条 20 字节 → 记账归还，剩余 40。
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(vec![0u8; 20]));
+        assert_eq!(payload(rx.try_recv()), vec![0u8; 20]);
         assert_eq!(rx.queued_bytes(), 40);
         // 释放出 20 字节后 10 字节可入（40 + 10 = 50 ≤ 64）。
-        tx.try_send(vec![0u8; 10]).unwrap();
+        tx.try_send(msg(vec![0u8; 10])).unwrap();
         assert_eq!(rx.queued_bytes(), 50);
     }
 
     #[test]
     fn sender_drop_drains_then_disconnects() {
         let (tx, rx) = channel(cap(8, 1024), Arc::new(|| {}));
-        tx.try_send(b"x".to_vec()).unwrap();
-        tx.try_send(b"y".to_vec()).unwrap();
+        tx.try_send(msg(b"x".to_vec())).unwrap();
+        tx.try_send(msg(b"y".to_vec())).unwrap();
         drop(tx);
         // 先排空残留，再报断连。
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(b"x".to_vec()));
-        assert_eq!(rx.try_recv(), RecvOutcome::Item(b"y".to_vec()));
+        assert_eq!(payload(rx.try_recv()), b"x".to_vec());
+        assert_eq!(payload(rx.try_recv()), b"y".to_vec());
         assert_eq!(rx.try_recv(), RecvOutcome::Disconnected);
         assert_eq!(rx.try_recv(), RecvOutcome::Disconnected, "断连是终止态");
     }
@@ -313,21 +332,21 @@ mod tests {
     fn receiver_drop_makes_send_disconnected() {
         let (tx, rx) = channel(cap(8, 1024), Arc::new(|| {}));
         drop(rx);
-        assert_eq!(tx.try_send(vec![1]), Err(ErrorCode::Disconnected));
+        assert_eq!(tx.try_send(msg(vec![1])), Err(ErrorCode::Disconnected));
     }
 
     #[test]
     fn write_wakes_only_on_empty_to_nonempty_transition() {
         let (w, n) = counting_waker();
         let (tx, rx) = channel(cap(8, 1024), w);
-        tx.try_send(vec![1]).unwrap();
+        tx.try_send(msg(vec![1])).unwrap();
         assert_eq!(n.load(Ordering::SeqCst), 1, "首次写入（空→非空）应唤醒");
-        tx.try_send(vec![2]).unwrap();
+        tx.try_send(msg(vec![2])).unwrap();
         assert_eq!(n.load(Ordering::SeqCst), 1, "已非空时后续写入不重复唤醒");
         // 取空后再写 → 再次唤醒。
         assert!(matches!(rx.try_recv(), RecvOutcome::Item(_)));
         assert!(matches!(rx.try_recv(), RecvOutcome::Item(_)));
-        tx.try_send(vec![3]).unwrap();
+        tx.try_send(msg(vec![3])).unwrap();
         assert_eq!(n.load(Ordering::SeqCst), 2, "取空后再写入应再次唤醒");
     }
 
@@ -344,14 +363,14 @@ mod tests {
         // DIST：sender 在子线程写入、main 线程接收端轮询取到（无固定 sleep，yield + 截止时刻兜底）。
         let (tx, rx) = channel(cap(8, 1024), Arc::new(|| {}));
         let producer = std::thread::spawn(move || {
-            tx.try_send(b"ping".to_vec()).unwrap();
+            tx.try_send(msg(b"ping".to_vec())).unwrap();
             // 保持 tx 存活至 main 取到，避免调用方误读为断连（子线程返回即 drop tx）。
             tx
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let got = loop {
             match rx.try_recv() {
-                RecvOutcome::Item(v) => break v,
+                RecvOutcome::Item(m) => break m.payload,
                 RecvOutcome::Empty => {
                     assert!(std::time::Instant::now() <= deadline, "跨线程等待消息超时");
                     std::thread::yield_now();

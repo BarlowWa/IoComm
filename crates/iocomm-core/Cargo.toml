@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "IoComm 核心：事件循环（mio）· 计时器 · 缓冲 · 句柄表 · 错误码"
+description = "IoComm 核心：事件循环（mio）· 计时器 · 缓冲 · 句柄表 · 错误码 · 共享消息信封类型"
 
 [dependencies]
 mio.workspace = true
