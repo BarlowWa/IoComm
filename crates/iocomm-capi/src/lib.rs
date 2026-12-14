@@ -3,13 +3,13 @@
 //! 职责（架构 §2）：C ABI，产出 `staticlib` / `cdylib`。依赖 `iocomm`（门面）+ `core`（错误码）。
 //! 对外契约是 `include/iocomm/iocomm.h`（C 头为权威，c-abi.md §3）。
 //!
-//! ## 已导出（20 个）：运行时控制面 + 端点对象层（含查询 API）
+//! ## 已导出（21 个）：运行时控制面 + 端点对象层（含查询 API）
 //!
 //! - **运行时控制面**（10）：`runtime_{create,destroy,start,stop,drain,run_once,run_for,wakeup,node_id,node_name}`；
 //!   加版本/错误串 `strerror`、`version_string`、`abi_version`（3）。
-//! - **本批新增**：`runtime_reconfigure`（第 11 个 `runtime_*`）+ 端点对象层 `endpoint_{create,destroy,count}`（3）；
-//!   再加查询 API `endpoint_{lookup,get,name_state}`（3）。
-//!   合计 `endpoint_*` 6 + `runtime_*` 11 + `strerror`/`version_string`/`abi_version` 3 = **20**。
+//! - **端点对象层**：`runtime_reconfigure`（第 11 个 `runtime_*`）+ `endpoint_{create,destroy,count}`（3）；
+//!   查询 API `endpoint_{lookup,get,name_state}`（3）；原始监听地址 `endpoint_local_addr`（1）。
+//!   合计 `endpoint_*` 7 + `runtime_*` 11 + `strerror`/`version_string`/`abi_version` 3 = **21**。
 //!
 //! 共用地基：`iocomm_error` 填充、opaque 句柄（`!Send` Runtime 的两平面注册表）、`catch_unwind` 包裹、ABI 头校验。
 //!
@@ -30,8 +30,10 @@
 //!   （见行内 `TODO(socket-slice)` / `TODO(callback-slice)`）。
 //!
 //! ## 未覆盖（PARTIAL，调用方勿据本条认为已实现）
-//! - `endpoint_local_addr/set_overflow/accept/send(_async)/recv/condition_subscribe`
+//! - `endpoint_set_overflow/accept/send(_async)/recv/condition_subscribe`
 //!   与连接 / 收发 / 订阅 / 发现 / 监控全部函数——后续切片。
+//! - `endpoint_local_addr` 已接线，但 **tcp/unix/pipe 监听端点返回配置的原始 `listen_addr`**（bind 未落地，
+//!   端口 0 不做实际替换）——FR-8.12 对该三类的完整语义随 bind 落地。
 //! - owned 模式：门面 `Runtime::new` 对 `Owned` 返 `NotSupported`，C 层转发。
 //! - `node_id == 0` 自动派生：门面拒 `node_id == 0`（`InvalidArgument`），C 层转发；`state_dir` 不解引用。
 

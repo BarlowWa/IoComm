@@ -418,7 +418,10 @@ int32_t iocomm_endpoint_name_state(iocomm_runtime_t rt,
  * 缓冲契约（与 runtime_node_name 不同，下列都是合法入参）：
  *   buf==NULL 且 buf_len==0 → 仅查询所需长度（*out_len = 所需字节数，不含 NUL），OK；
  *   buf 非 NULL 但 buf_len < 所需+1 → RESOURCE_EXHAUSTED，*out_len 仍写所需长度；
- *   成功写入 NUL 结尾串，*out_len = 不含 NUL 的长度；out_len == NULL → INVALID_ARGUMENT。 */
+ *   成功写入 NUL 结尾串，*out_len = 不含 NUL 的长度；out_len == NULL → INVALID_ARGUMENT。
+ * M1 实现状态（2026-12-14）：已接线；inproc 返回进程内名字。tcp/unix/pipe 的 bind 尚未落地，
+ *   这三类监听端点返回**配置的原始 listen_addr**（如 "0.0.0.0:0"，端口 0 暂不替换为实际端口）——
+ *   PARTIAL，随 bind 落地补全「端口 0 → 实际端口」。Stopped 下可用（只读）。 */
 int32_t iocomm_endpoint_local_addr(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                    char* buf, uint64_t buf_len,
                                    uint64_t* out_len, iocomm_error* err);

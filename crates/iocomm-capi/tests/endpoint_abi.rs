@@ -8,7 +8,7 @@
 //!   销毁 Runtime（连带释放名字锁）避免同名撞车。今后新增 capi 测试目标时须用**不可复现的名字**，
 //!   否则会因进程级锁跨用例撞车而波动（`runtime_abi.rs` 不建端点，故现无冲突）。
 
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr};
 use std::mem::size_of;
 use std::sync::{Mutex, MutexGuard};
 
@@ -48,6 +48,15 @@ extern "C" {
         rt: u64,
         name: *const c_char,
         name_len: u64,
+        err: *mut AbiError,
+    ) -> i32;
+    // —— 原始监听地址 ——
+    fn iocomm_endpoint_local_addr(
+        rt: u64,
+        ep: u64,
+        buf: *mut c_char,
+        buf_len: u64,
+        out_len: *mut u64,
         err: *mut AbiError,
     ) -> i32;
 }
@@ -809,4 +818,263 @@ fn name_state_stale_runtime_is_stale_handle() {
     let mut err = sentinel();
     assert_eq!(call_name_state(stale, b"ns-x", &mut err), 0, "错误时返回 0");
     assert_eq!(err.code, ErrorCode::StaleHandle as i32);
+}
+
+// ───────────────────────── 查询 API：local_addr ─────────────────────────
+
+#[test]
+fn local_addr_inproc_and_buffer_contract() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let addr = b"la-ip-listener";
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"la-ip-ep");
+    with_listen(&mut cfg, b"inproc", addr);
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+
+    // 1) 仅查长度：buf==NULL 且 buf_len==0 → OK，out_len = 名字字节长（不含 NUL）。
+    let mut out_len = 0u64;
+    let mut err = sentinel();
+    // SAFETY: buf NULL 且 len 0（合法探测）。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(rt, ep, std::ptr::null_mut(), 0, &mut out_len, &mut err)
+    };
+    assert_eq!(rc, 0, "仅查长度应 OK");
+    assert_eq!(out_len, addr.len() as u64);
+
+    // 2) buf 太小 → RESOURCE_EXHAUSTED，out_len 仍写所需长度。
+    let mut small = [0i8; 1];
+    let mut out_len = 0u64;
+    // SAFETY: buf 至少 buf_len 可写。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            small.as_mut_ptr() as *mut c_char,
+            1,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, ErrorCode::ResourceExhausted as i32);
+    assert_eq!(
+        out_len,
+        addr.len() as u64,
+        "RESOURCE_EXHAUSTED 仍写所需长度"
+    );
+
+    // 2b) 精确边界：need = len+1 = 15。buf_len=14（== len，少 NUL）→ RESOURCE_EXHAUSTED；
+    //     buf_len=15（== need）→ OK。守护 need=len+1 的差一分支。
+    let mut exact = [0i8; 15];
+    let mut out_len = 0u64;
+    // SAFETY: exact 至少 14 可写。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            exact.as_mut_ptr() as *mut c_char,
+            addr.len() as u64,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(
+        rc,
+        ErrorCode::ResourceExhausted as i32,
+        "buf_len==len 少 NUL → RE"
+    );
+    assert_eq!(out_len, addr.len() as u64);
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            exact.as_mut_ptr() as *mut c_char,
+            addr.len() as u64 + 1,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, 0, "buf_len==need（含 NUL）→ OK");
+
+    // 3) 缓冲充足 → OK，写入 NUL 结尾串，out_len = 不含 NUL 的长度。
+    let mut buf = [0i8; 64];
+    let mut out_len = 0u64;
+    // SAFETY: buf 充足。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            buf.as_mut_ptr() as *mut c_char,
+            64,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(out_len, addr.len() as u64);
+    let got = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+        .to_str()
+        .unwrap();
+    assert_eq!(got, "la-ip-listener", "inproc 返回进程内名字");
+}
+
+#[test]
+fn local_addr_ok_does_not_write_err() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"la-ok-ep");
+    with_listen(&mut cfg, b"inproc", b"la-ok-addr");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    let mut buf = [0i8; 64];
+    let mut out_len = 0u64;
+    let mut err = sentinel();
+    // SAFETY: buf 充足。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            buf.as_mut_ptr() as *mut c_char,
+            64,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, 0);
+    // §3.1：成功路径不写 err（哨兵保持）。
+    assert_eq!(err.size, 0xDEAD, "成功路径不应写 err.size");
+    assert_eq!(err.code, 0x7FFF, "成功路径不应改写 err.code");
+}
+
+#[test]
+fn local_addr_outbound_is_invalid_state() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"la-out-only");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    let mut buf = [0i8; 64];
+    let mut out_len = 0u64;
+    let mut err = sentinel();
+    // SAFETY: buf 充足。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            buf.as_mut_ptr() as *mut c_char,
+            64,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, ErrorCode::InvalidState as i32, "纯出站 → INVALID_STATE");
+    assert_eq!(err.code, ErrorCode::InvalidState as i32);
+}
+
+#[test]
+fn local_addr_tcp_returns_raw_config() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"la-tcp-ep");
+    with_listen(&mut cfg, b"tcp", b"0.0.0.0:0");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    let mut buf = [0i8; 64];
+    let mut out_len = 0u64;
+    let mut err = sentinel();
+    // SAFETY: buf 充足。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            buf.as_mut_ptr() as *mut c_char,
+            64,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, 0);
+    let got = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+        .to_str()
+        .unwrap();
+    // PARTIAL（bind 未落地）：原始配置值，端口 0 不做实际替换。
+    assert_eq!(got, "0.0.0.0:0", "tcp 返回配置的原始监听值（M1 PARTIAL）");
+}
+
+#[test]
+fn local_addr_null_outlen_stale_and_cross_runtime() {
+    let _g = lock();
+    let (rt, _rtg) = make_rt();
+    let mut cfg = good_ep_cfg();
+    with_name(&mut cfg, b"la-null-ep");
+    with_listen(&mut cfg, b"inproc", b"la-null-addr");
+    let (ep, rc) = create_ep(rt, &cfg);
+    assert_eq!(rc, 0);
+    let mut buf = [0i8; 64];
+    let mut err = sentinel();
+    // out_len == NULL → INVALID_ARGUMENT。
+    // SAFETY: out_len 传 NULL（被测输入）。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt,
+            ep,
+            buf.as_mut_ptr() as *mut c_char,
+            64,
+            std::ptr::null_mut(),
+            &mut err,
+        )
+    };
+    assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+
+    // buf NULL 但 buf_len != 0 → INVALID_ARGUMENT（非法指针，非「仅查长度」；与 node_name 同口径）。
+    let mut out_len = 0u64;
+    // SAFETY: buf NULL、len 非 0（被测输入）。
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(rt, ep, std::ptr::null_mut(), 8, &mut out_len, &mut err)
+    };
+    assert_eq!(rc, ErrorCode::InvalidArgument as i32);
+
+    // 跨 Runtime：A 的端点句柄在 B 上 → STALE_HANDLE（AC-129①）。
+    let (rt_b, _rtgb) = make_rt();
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            rt_b,
+            ep,
+            buf.as_mut_ptr() as *mut c_char,
+            64,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, ErrorCode::StaleHandle as i32);
+
+    // stale rt → STALE_HANDLE。
+    let stale = {
+        let mut r = 0u64;
+        let mut e = sentinel();
+        // SAFETY: 指针有效。
+        unsafe {
+            assert_eq!(
+                iocomm_runtime_create(&good_runtime_cfg(), &mut r, &mut e),
+                0
+            );
+            iocomm_runtime_destroy(r);
+        }
+        r
+    };
+    let rc = unsafe {
+        iocomm_endpoint_local_addr(
+            stale,
+            ep,
+            buf.as_mut_ptr() as *mut c_char,
+            64,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, ErrorCode::StaleHandle as i32);
 }

@@ -219,7 +219,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free。
 | `iocomm_conn_count` / `iocomm_discovery_snapshot_count` | `STALE_HANDLE`、`INTERNAL`（**count 族：成功与出错都写 `err`**——成功 `code = ICOMM_OK`，出错置码并返回 0；调用方**无需预置 `err`** 即可读 `err.code` 区分「0 条」与「出错」，见 §3.1 count 族例外，2026-12-01 N-89） |
 | `iocomm_endpoint_count` | **无错误通道**（AC-95 豁免）：签名无 `err`；`rt` 无效时返回 **0**，与「该 Runtime 没有端点」不可区分——调用方若需区分，用 `iocomm_endpoint_get` 或任何带 `err` 的入口探测 |
 | `iocomm_endpoint_name_state` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INTERNAL`（错误码仍走 `err`，返回值恒为 0）。**M1 实现状态（2026-12-10）**：已接线；三态经进程级名字锁探测（本进程本地表含全部 Runtime → `HELD_BY_SELF`，OS 命名对象 → `HELD_BY_OTHER`，皆无 → `FREE`）；成功也写 `err.code=ICOMM_OK`（N-89 值可判别）。**Stopped 下可用**（只读查询） |
-| `iocomm_endpoint_local_addr` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（**纯出站端点**没有监听地址，见 §5.1c 规则 1）、`RESOURCE_EXHAUSTED`、`INTERNAL` |
+| `iocomm_endpoint_local_addr` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（**纯出站端点**没有监听地址，见 §5.1c 规则 1）、`RESOURCE_EXHAUSTED`、`INTERNAL`。**M1 实现状态（2026-12-14）**：已接线；inproc 返回进程内名字；**tcp/unix/pipe 的 bind 未落地**，这三类监听端点返回**配置的原始 `listen_addr`**（端口 0 暂不替换为实际端口，PARTIAL，随 bind 补全 FR-8.12）。Stopped 下可用（只读，见 §4 白名单） |
 | `iocomm_endpoint_set_overflow` | `STALE_HANDLE`（含**句柄属于其他 Runtime**）、`INVALID_ARGUMENT`（枚举非法）、`INTERNAL` |
 | `iocomm_endpoint_accept` | `STALE_HANDLE`、`INVALID_ARGUMENT`（**纯出站端点**——`listen_transport` 与 `listen_addr` 均空，§5.1c 规则 1——没有可交付的入站连接）、`RESOURCE_EXHAUSTED`、`INTERNAL`。**无 `INVALID_STATE`**——它与端点级收消息（`iocomm_subscribe(ep)` / `iocomm_endpoint_recv(ep)`）是**两条正交的轴**，可任意顺序注册（2026-11-05，N-37，见 §6.4 开头的「正交性」段） |
 | `iocomm_subscribe` / `iocomm_conn_subscribe` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（`recv` 已启用，§6.4 二选一；`conn_subscribe` 另有「该连接已由端点级订阅 / 拉取持有」，见 §5.2）、`RESOURCE_EXHAUSTED`、`INTERNAL` |
@@ -772,7 +772,10 @@ int32_t iocomm_endpoint_name_state(iocomm_runtime_t rt,
  *   - `buf` 非 NULL 但 `buf_len < 所需长度 + 1` → `RESOURCE_EXHAUSTED`，`*out_len` **仍写**所需长度（调用方据此扩容重试）；
  *   - 成功时写入 **NUL 结尾**字符串，`*out_len` = 不含 NUL 的长度；
  *   - `out_len == NULL` → `INVALID_ARGUMENT`。
- *   （2026-11-24 补，mi4；「是否允许只查询长度」是本函数与 `runtime_node_name` 的**有意差异**，不是笔误。） */
+ *   （2026-11-24 补，mi4；「是否允许只查询长度」是本函数与 `runtime_node_name` 的**有意差异**，不是笔误。）
+ * **M1 实现状态（2026-12-14）**：已接线。inproc 返回进程内名字；**tcp/unix/pipe 的 bind 尚未落地**，
+ *   这三类监听端点返回**配置的原始 `listen_addr`**（如 `"0.0.0.0:0"`，端口 0 **暂不**替换为实际端口）——
+ *   PARTIAL，随 bind 落地补全「端口 0 → 实际端口」。纯出站 → `INVALID_STATE` 已生效；Stopped 下可用（只读）。 */
 int32_t iocomm_endpoint_local_addr(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                                    char* buf, uint64_t buf_len,
                                    uint64_t* out_len, iocomm_error* err);

@@ -1,4 +1,5 @@
-//! 6 个端点对象层 C ABI 导出（`iocomm_endpoint_*`）：create / destroy / count + lookup / get / name_state。
+//! 7 个端点对象层 C ABI 导出（`iocomm_endpoint_*`）：create / destroy / count + lookup / get / name_state
+//! + local_addr。
 //!
 //! 端点句柄直接复用门面 `HandleTable` 产出的 `u64`（含 Runtime 标签 + 代际），capi **不设**第二套
 //! endpoint 注册表——门面所有 endpoint 操作都在 `&mut Runtime`（loop 面）上，经 [`handle::with_loop`] 串行调用：
@@ -8,6 +9,8 @@
 //! 无 `err` 通道的 `count` 经 [`crate::error::catch_u32`] 防 panic 穿越（panic → `0`）。
 //! `name_state` 返回值本身是状态值（0/1/2）、且成功也须写 `err.code==OK`（N-89），故走专用的
 //! [`crate::error::mark_ok`] 包裹而非通用 [`catch`]。
+//! `local_addr` 走通用 [`catch`]（成功返回 `0`，非值可判别）；经 [`handle::with_loop`] 读本 Runtime 的端点表
+//! （只读 `&Runtime`，与 `lookup`/`get` 同径）——`with_loop` 与状态无关，Stopped 下亦可用。
 
 // `#[no_mangle]`/C 命名约定要求的函数名不符合 Rust snake_case；统一豁免。
 #![allow(
@@ -155,6 +158,73 @@ pub unsafe extern "C" fn iocomm_endpoint_get(
                 Ok(Err(e)) => e,
                 Err(e) => e,
             }
+        })
+    }
+}
+
+/// `int32_t iocomm_endpoint_local_addr(iocomm_runtime_t, iocomm_endpoint_t, char*, uint64_t, uint64_t*, iocomm_error*)`
+/// —— 查询端点原始监听地址（c-abi §5.1 / FR-8.12）。纯出站端点 → `INVALID_STATE`。
+///
+/// **缓冲契约**（与 `runtime_node_name` 不同，下列取值**都是合法入参**，c-abi §5.1）：
+/// - `out_len == NULL` → `INVALID_ARGUMENT`；
+/// - `buf == NULL` 且 `buf_len == 0` → 仅查询所需长度：`*out_len = 地址字节长`（不含 NUL）、返回 `OK`；
+///   （`buf == NULL` 但 `buf_len != 0` 属非法指针 → `INVALID_ARGUMENT`，与 `node_name` 同口径。）
+/// - `buf` 非 NULL 但 `buf_len < 所需 + 1` → `RESOURCE_EXHAUSTED`，`*out_len` **仍写**所需长度；
+/// - 成功：写入 **NUL 结尾** 串，`*out_len = 不含 NUL 的长度`。
+///
+/// **只读**、与 Runtime 状态无关（Stopped 下可用）——经 [`handle::with_loop`] 只读访问本 Runtime 的端点表
+/// （与 `lookup`/`get` 同径，`with_loop` 与状态无关）。
+/// **M1 实现口径（PARTIAL）**：tcp/unix/pipe 监听端点返回**配置的原始 `listen_addr`**（端口 0 不做实际替换，
+/// bind 未落地）；inproc 返回进程内名字。详见门面 `Runtime::endpoint_local_addr`。
+///
+/// # Safety
+/// `ep` 为端点句柄（不 deref）；`buf` 为 NULL 或指向至少 `buf_len` 字节可写；`out_len`/`err` 为 NULL 或有效。
+#[no_mangle]
+pub unsafe extern "C" fn iocomm_endpoint_local_addr(
+    rt: u64,
+    ep: u64,
+    buf: *mut std::ffi::c_char,
+    buf_len: u64,
+    out_len: *mut u64,
+    err: *mut AbiError,
+) -> i32 {
+    // SAFETY: 透传各指针；NULL 由内部判定。
+    unsafe {
+        catch(err, || {
+            if out_len.is_null() {
+                return ErrorCode::InvalidArgument;
+            }
+            // `buf == NULL 且 buf_len == 0` 是本函数独有、唯一合法的「仅查长度」调用（c-abi §5.1，
+            // 与 `runtime_node_name` 的有意差异）；其余任何 NULL `buf`（如 NULL+len≠0）都是非法指针 →
+            // INVALID_ARGUMENT（与 `node_name` 同口径）。
+            let len_only = buf.is_null() && buf_len == 0;
+            if buf.is_null() && !len_only {
+                return ErrorCode::InvalidArgument;
+            }
+            // 门面返回 Result<&str,_>，其借用 `&Runtime` 不可逃出闭包 → 在闭包内 `to_owned`。
+            let addr = match handle::with_loop(rt, |r| r.endpoint_local_addr(ep).map(str::to_owned))
+            {
+                Ok(Ok(a)) => a,
+                Ok(Err(e)) => return e,
+                Err(e) => return e,
+            };
+            let need = addr.len() as u64 + 1; // 含 NUL
+                                              // SAFETY: out_len 非 NULL（上方已判）。
+            *out_len = addr.len() as u64;
+            // 仅查长度：不拷贝，直接 OK（*out_len 已写所需长度）。
+            if len_only {
+                return ErrorCode::Ok;
+            }
+            // buf 非 NULL 但容量不足 → RESOURCE_EXHAUSTED（*out_len 已写所需长度，调用方据此扩容重试）。
+            if buf_len < need {
+                return ErrorCode::ResourceExhausted;
+            }
+            // 拷地址 + NUL。
+            // SAFETY: buf 至少 buf_len ≥ need 字节可写。
+            let dst = std::slice::from_raw_parts_mut(buf as *mut u8, need as usize);
+            dst[..addr.len()].copy_from_slice(addr.as_bytes());
+            dst[addr.len()] = 0;
+            ErrorCode::Ok
         })
     }
 }

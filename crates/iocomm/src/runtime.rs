@@ -39,9 +39,9 @@
 //! **未覆盖（推迟到后续增量，调用方勿据本条认为已实现）**：
 //! - **owned 模式 IO 线程**（AC-83）：`driver_mode == Owned` 在本骨架返回 [`ErrorCode::NotSupported`]。
 //! - **自动 `node_id` 文件派生**（AC-115）：`node_id == 0` 返回 `INVALID_ARGUMENT`（显式配置是唯一入口）。
-//! - **端点与连接的其余对象**：tcp/unix/pipe 传输（`connect` → `NOT_SUPPORTED`）、`endpoint_local_addr`、
-//!   `endpoint_lookup`/`get`/`name_state`（查询 API；AC-89 的 `lookup=NOT_FOUND` / `name_state=HELD_BY_OTHER`
-//!   观测随其一并落地——**跨进程唯一性本身已由 `name_lock` 实现**，见上「已实现」）、**订阅句柄体系**
+//! - **端点与连接的其余对象**：tcp/unix/pipe 传输（`connect` → `NOT_SUPPORTED`；`endpoint_local_addr` 对这三类
+//!   监听端点仅返回**配置的原始 `listen_addr`**——bind 未落地、不做端口 0→实际替换，PARTIAL，见该方法文档）、
+//!   **订阅句柄体系**
 //!   （`iocomm_subscription_t` + `iocomm_unsubscribe` + 父对象销毁级联失效，§6.4）——`endpoint_subscribe` 现返
 //!   `ErrorCode`、C 侧 `*out_sub` 写 0；`conn_retain`/inbound 借用句柄/自动回收（§5.2）、`connect_async`、以及
 //!   conn/subscription/snapshot/monitor 其余对象——随各自子系统落地。
@@ -1288,6 +1288,38 @@ impl Runtime {
         NameLock::global().probe(name)
     }
 
+    /// 查询端点实际监听的地址（C ABI `endpoint_local_addr`；FR-8.12）。
+    ///
+    /// 返回**原始监听值**（不是发现表的通告值）：inproc 监听端点返回进程内 `listen_addr` 名字；
+    /// tcp/unix/pipe 监听端点返回其**配置的原始 `listen_addr`**。纯出站端点（无 `listen`）→ `InvalidState`。
+    ///
+    /// **M1 实现口径（PARTIAL）**：tcp/unix/pipe 的 bind 尚未落地（见 [`crate::endpoint`] 模块文档），故这三类
+    /// 仅**登记**监听配置、不真正打开 socket——本函数对其返回**原样配置值**（如 `"0.0.0.0:0"`，端口 0 **不**被替换为
+    /// 实际端口）。待 bind 落地后，本函数改为返回「端口 0 → 实际端口、通配地址原样保留」以完整满足 FR-8.12；
+    /// 届时为本函数唯一需改动的实现点。inproc 无 socket、「名字即地址」，已是完整语义。
+    ///
+    /// 只读、与 Runtime 状态无关（Stopped 下可用；c-abi §4 只读白名单含 `endpoint_local_addr`）。
+    ///
+    /// # Errors
+    /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类不符；`InvalidState`：纯出站端点无监听地址
+    /// （c-abi §5.1c 规则 1 / AC-110①）。
+    pub fn endpoint_local_addr(&self, handle: u64) -> Result<&str, ErrorCode> {
+        let ep = match self.ctx.objects.get(handle, Kind::Endpoint) {
+            Ok(Object::Endpoint(ep)) => ep,
+            Ok(Object::Conn(_)) => return Err(ErrorCode::StaleHandle),
+            Err(e) => return Err(e.into()),
+        };
+        // inproc 监听：运行时状态里持有实际名字（`§5.1b`：inproc 的 local_addr 返回名字）。
+        if let Some(ip) = ep.inproc() {
+            return Ok(ip.addr.as_str());
+        }
+        // 其余监听（tcp/unix/pipe，bind 未落地）：返回配置的原始 listen_addr（PARTIAL，见方法文档）。
+        // 纯出站端点（listen == None）→ 无监听地址可报。
+        ep.listen()
+            .map(|l| l.addr.as_str())
+            .ok_or(ErrorCode::InvalidState)
+    }
+
     /// 驱动一轮 loop（manual；首次调用记录 loop 线程）。语义对齐 C ABI `run_once`：
     /// 有工作（含纯唤醒）→ `OK`；纯空闲 → `TIMEOUT`（正常事件）；poll 故障 → `INTERNAL`。
     /// 不限状态（`Created` / `Running` / `Stopped` 均可，N-110）。
@@ -1758,6 +1790,40 @@ mod tests {
             Ok(NameState::HeldBySelf),
             "另一 Runtime 持名属本进程 → HeldBySelf，非 HeldByOther"
         );
+    }
+
+    #[test]
+    fn endpoint_local_addr_inproc_tcp_outbound_and_stale() {
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        // inproc 监听：返回进程内 listen_addr 名字（§5.1b）。
+        let ip_addr = uniq("la-ip");
+        let ip = rt
+            .endpoint_create(&inproc_cfg(&uniq("la-ip-ep"), &ip_addr))
+            .unwrap();
+        assert_eq!(rt.endpoint_local_addr(ip), Ok(ip_addr.as_str()));
+
+        // tcp 监听（bind 未落地）：返回配置的原始 listen_addr，端口 0 不做实际替换（PARTIAL，见方法文档）。
+        let tcp = rt
+            .endpoint_create(&EndpointConfig {
+                name: uniq("la-tcp-ep"),
+                listen_transport: Some("tcp".to_string()),
+                listen_addr: Some("0.0.0.0:0".to_string()),
+                ..EndpointConfig::default()
+            })
+            .unwrap();
+        assert_eq!(rt.endpoint_local_addr(tcp), Ok("0.0.0.0:0"));
+
+        // 纯出站端点（无 listen）→ InvalidState（无监听地址，AC-110①）。
+        let out = rt.endpoint_create(&ep_cfg(&uniq("la-out"))).unwrap();
+        assert_eq!(rt.endpoint_local_addr(out), Err(ErrorCode::InvalidState));
+
+        // 销毁后 → StaleHandle。
+        assert_eq!(rt.endpoint_destroy(ip), ErrorCode::Ok);
+        assert_eq!(rt.endpoint_local_addr(ip), Err(ErrorCode::StaleHandle));
+
+        // 跨 Runtime：A 的端点句柄在 B 上 → StaleHandle（AC-129①，标签校验先于对象访问）。
+        let rt_b = make(valid(), leak_alloc()).unwrap();
+        assert_eq!(rt_b.endpoint_local_addr(tcp), Err(ErrorCode::StaleHandle));
     }
 
     // ── inproc connect/accept 闭环（AC-80 / AC-81 / AC-82 / AC-129①）──
