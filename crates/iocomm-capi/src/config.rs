@@ -12,13 +12,13 @@ use facade::endpoint::{EndpointConfig, MAX_ENDPOINT_NAME_BYTES};
 use facade::runtime::{DriverMode, RuntimeConfig, TuneConfig};
 use iocomm_core::error::ErrorCode;
 
-use crate::abi::{EndpointConfigC, RuntimeConfigC, TuneConfigC};
+use crate::abi::{EndpointConfigC, RuntimeConfigC, SendOptionsC, TuneConfigC};
 
 /// 节点名 / 传输名 / 监听地址的软上限（头文件未规定；设 1 MiB 防误传超大 len 触发越界读）。超出 → `InvalidArgument`。
 /// （端点**名**另有更严的 255 B 上限，见 [`MAX_ENDPOINT_NAME_BYTES`]。）
 const MAX_STR_LEN: u64 = 1 << 20;
 
-/// `ICOMM_OVERFLOW_*` 的合法范围：`0`（默认 DROP_OLDEST）..=`4`（ERROR）。见 `iocomm.h:520-523`。
+/// `ICOMM_OVERFLOW_*` 的合法范围：`0`（默认 DROP_OLDEST）..=`4`（ERROR）。见 `iocomm.h:545-550`。
 const OVERFLOW_MAX: u8 = 4;
 
 /// 端点 / 运行时队列字节预算下限：非 0 须 ≥ 1 KiB（c-abi §5.1 / §6.0）。
@@ -225,6 +225,51 @@ pub unsafe fn decode_tune(cfg: *const TuneConfigC) -> Result<TuneConfig, ErrorCo
         max_message_size: cfg.max_message_size,
         queue_budget_bytes: cfg.queue_budget_bytes,
         queue_total_bytes: cfg.queue_total_bytes,
+    })
+}
+
+/// 已解码的 `iocomm_send_options`：同步路径只关心 `CLOSE_AFTER` 与 `correlation_id`
+/// （`queue_timeout_ms` 同步忽略、`reserved8` 不校验）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendFlags {
+    pub close_after: bool,
+    pub correlation_id: u64,
+}
+
+/// `ICOMM_SEND_CLOSE_AFTER`（`iocomm.h:575`）。
+const SEND_CLOSE_AFTER: u8 = 0x01;
+
+/// 解码并校验 C 发送选项（`iocomm_send_options`）。
+///
+/// 校验顺序（c-abi §3.4 / §3.2.1）：`opt` NULL → `hdr.size` 过小 → ABI 主版本不符 →
+/// 必需能力位不满足 → `flags` 未定义位。`queue_timeout_ms` 同步路径忽略。
+///
+/// # Safety
+/// `opt` 为 NULL，或指向一个按头文件布局、**完整** `SendOptionsC` 大小可读的内存
+/// （实现整体读取结构体后再校验 `hdr`）。
+pub unsafe fn decode_send_options(opt: *const SendOptionsC) -> Result<SendFlags, ErrorCode> {
+    if opt.is_null() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    // SAFETY: 调用方保证 opt 指向有效 SendOptionsC。
+    let opt = unsafe { &*opt };
+
+    if opt.hdr.size < std::mem::size_of::<SendOptionsC>() as u32 {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if opt.hdr.abi_major != crate::ABI_MAJOR {
+        return Err(ErrorCode::NotSupported);
+    }
+    if opt.hdr.features_required != 0 {
+        return Err(ErrorCode::NotSupported);
+    }
+    // 只有 CLOSE_AFTER 一位已定义；其余位 → InvalidArgument（§3.3 枚举/保留位）。
+    if opt.flags & !SEND_CLOSE_AFTER != 0 {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(SendFlags {
+        close_after: opt.flags & SEND_CLOSE_AFTER != 0,
+        correlation_id: opt.correlation_id,
     })
 }
 
@@ -532,6 +577,85 @@ mod tests {
         assert_eq!(
             unsafe { decode_tune(&c) }.err(),
             Some(ErrorCode::NotSupported)
+        );
+    }
+
+    // ── decode_send_options ──
+
+    fn good_opts() -> SendOptionsC {
+        SendOptionsC {
+            hdr: crate::abi::AbiHeader {
+                size: size_of::<SendOptionsC>() as u32,
+                abi_major: crate::ABI_MAJOR,
+                abi_minor: crate::ABI_MINOR,
+                reserved0: 0,
+                features: 0,
+                features_required: 0,
+            },
+            flags: 0,
+            reserved8: [0; 7],
+            correlation_id: 0,
+            queue_timeout_ms: 0,
+        }
+    }
+
+    #[test]
+    fn send_options_decode_happy_and_flags() {
+        let mut o = good_opts();
+        o.correlation_id = 0x1234;
+        let f = unsafe { decode_send_options(&o) }.unwrap();
+        assert_eq!(
+            f,
+            SendFlags {
+                close_after: false,
+                correlation_id: 0x1234
+            }
+        );
+        let mut o = good_opts();
+        o.flags = 0x01;
+        let f = unsafe { decode_send_options(&o) }.unwrap();
+        assert!(f.close_after);
+        // queue_timeout_ms 同步忽略（任意值不影响结果）。
+        let mut o = good_opts();
+        o.queue_timeout_ms = 9999;
+        assert!(unsafe { decode_send_options(&o) }.is_ok());
+    }
+
+    #[test]
+    fn send_options_decode_rejects_bad_inputs() {
+        assert_eq!(
+            unsafe { decode_send_options(std::ptr::null()) }.err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+        let mut o = good_opts();
+        o.hdr.size = 8;
+        assert_eq!(
+            unsafe { decode_send_options(&o) }.err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+        let mut o = good_opts();
+        o.hdr.abi_major = 2;
+        assert_eq!(
+            unsafe { decode_send_options(&o) }.err(),
+            Some(ErrorCode::NotSupported)
+        );
+        let mut o = good_opts();
+        o.hdr.features_required = 1;
+        assert_eq!(
+            unsafe { decode_send_options(&o) }.err(),
+            Some(ErrorCode::NotSupported)
+        );
+        let mut o = good_opts();
+        o.flags = 0x02;
+        assert_eq!(
+            unsafe { decode_send_options(&o) }.err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+        let mut o = good_opts();
+        o.flags = 0x03; // 已定义位 + 未定义位 → 仍拒。
+        assert_eq!(
+            unsafe { decode_send_options(&o) }.err(),
+            Some(ErrorCode::InvalidArgument)
         );
     }
 }

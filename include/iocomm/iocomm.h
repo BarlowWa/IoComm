@@ -455,7 +455,12 @@ int32_t iocomm_endpoint_accept(iocomm_runtime_t rt, iocomm_endpoint_t ep,
 /* 出站连接（同步）：阻塞调用者线程；loop 线程上返回 WOULD_DEADLOCK。
  * 成功返回时双向 HELLO 已完成，out_conn 立即可收可发。总等待上限 = connect_timeout_ms + 5000。
  * connect_timeout_ms == 0 = 不设额外 TCP 建立截止（只受 OS TCP 超时约束，N-98）。
- * ep_owner 指定归属端点（用于扇出与 conn_count 过滤）；0 = 不属于任何端点。 */
+ * ep_owner 指定归属端点（用于扇出与 conn_count 过滤）；0 = 不属于任何端点。
+ * M1 实现状态（2026-12-15）：仅 inproc 已接线（非 inproc → NOT_SUPPORTED，未知传输名优先于 addr 空校验）；
+ *   ep_owner=0 已支持（无主连接不进入任何端点扇出）；connect_timeout_ms 在 inproc 无握手段、忽略（PARTIAL）；
+ *   Stopped → CLOSED 为门面第一检查（先于 STALE_HANDLE/WOULD_DEADLOCK）；capi 外层参数校验
+ *   （out_conn/transport/addr 空）与 transport != "inproc" 的 NOT_SUPPORTED 先于 Stopped，
+ *   故「Stopped + 非 inproc」组合返回 NOT_SUPPORTED；TIMEOUT 本切片不可触发。 */
 int32_t iocomm_connect(iocomm_runtime_t rt, iocomm_endpoint_t ep_owner,
                        const char* transport, uint64_t transport_len,
                        const char* addr, uint64_t addr_len,
@@ -497,7 +502,10 @@ int32_t iocomm_conn_retain(iocomm_runtime_t rt, iocomm_conn_t conn,
 
 /* 立即关闭一条连接（入站或出站均可）。在途异步发送 → CANCELLED；之后以优雅关闭终止（FIN/断开通知）。
  * 不阻塞；任意线程可调用（同一连接创建/销毁由调用方串行化）。重复调用 → STALE_HANDLE。
- * 「先 flush 再关」用 conn_close_graceful；「发完这条就关」用 ICOMM_SEND_CLOSE_AFTER；「异常中止」用 conn_abort。 */
+ * 「先 flush 再关」用 conn_close_graceful；「发完这条就关」用 ICOMM_SEND_CLOSE_AFTER；「异常中止」用 conn_abort。
+ * M1 实现状态（2026-12-15）：已接线（摘对象 + 清接收槽）；经 loop-plane 互斥同步串行——另一线程正处
+ *   run_once(T) 时本调用可能等待该轮结束（≤T），与「不阻塞」的偏差为 PARTIAL（同 endpoint_destroy 先例）；
+ *   WOULD_DEADLOCK 本切片不可触发（无回调通路）。 */
 int32_t iocomm_conn_destroy(iocomm_runtime_t rt, iocomm_conn_t conn,
                             iocomm_error* err);
 
@@ -592,7 +600,11 @@ int32_t iocomm_endpoint_send_async(iocomm_runtime_t rt, iocomm_endpoint_t ep,
 int32_t iocomm_send_cancel(iocomm_runtime_t rt, uint64_t op_id,
                            iocomm_error* err);
 
-/* 同步发送（点对点）：阻塞调用者线程；loop 线程上 → WOULD_DEADLOCK。timeout_ms == 0 = 只尝试一次。 */
+/* 同步发送（点对点）：阻塞调用者线程；loop 线程上 → WOULD_DEADLOCK。timeout_ms == 0 = 只尝试一次。
+ * M1 实现状态（2026-12-15）：inproc 已接线（写入对端接收队列）；支持 correlation_id 透传与 CLOSE_AFTER；
+ *   无发送队列/溢出策略——接收队列满直接 WOULD_BLOCK，timeout_ms 与 queue_timeout_ms 忽略（PARTIAL）；
+ *   错误序（与门面同序）：外层参数校验 → Stopped(CLOSED) → 句柄(STALE_HANDLE) → WOULD_DEADLOCK → TOO_LARGE → 运行期；
+ *   INVALID_STATE 本切片不可触发（无回调/借用通路）。 */
 int32_t iocomm_conn_send(iocomm_runtime_t rt, iocomm_conn_t conn,
                          const iocomm_send_options* opt,
                          iocomm_slice payload,
@@ -600,7 +612,9 @@ int32_t iocomm_conn_send(iocomm_runtime_t rt, iocomm_conn_t conn,
                          iocomm_error* err);
 
 /* 同步扇出。out_delivered = 已完整交给传输层的连接数；N=0 时返回 NO_RECEIVER。
- * 部分失败返回 OK，由 out_delivered < N 表达。 */
+ * 部分失败返回 OK，由 out_delivered < N 表达。
+ * M1 实现状态（2026-12-15）：inproc 已接线；支持 correlation_id 透传；CLOSE_AFTER → INVALID_ARGUMENT；
+ *   无发送队列、timeout_ms 忽略（同 conn_send，PARTIAL）；错误序同 conn_send；INVALID_STATE 不可触发。 */
 int32_t iocomm_endpoint_send(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                              const iocomm_send_options* opt,
                              iocomm_slice payload,
@@ -650,19 +664,28 @@ int32_t iocomm_unsubscribe(iocomm_runtime_t rt, iocomm_subscription_t sub,
                            uint64_t timeout_ms, iocomm_error* err);
 
 /* 拉取式接收（与 subscribe 二选一）。端点级 recv 的隐式持有规则与 subscribe 相同。
- * 成员连接的 conn_recv 不可用（返回 INVALID_STATE，不等待；该检查先于 WOULD_DEADLOCK）。 */
+ * 成员连接的 conn_recv 不可用（返回 INVALID_STATE，不等待；该检查先于 WOULD_DEADLOCK）。
+ * M1 实现状态（2026-12-15）：inproc 已接线（首次调用启用该端点拉取模式；任何返回 TIMEOUT 的路径都
+ *   已成功执行过门面 endpoint_recv，故首调必然启用拉取模式）；等待为轮询等待（SystemClock 判截止、
+ *   1 ms 间隔），PARTIAL：timeout_ms==0 走阻塞单次——另一线程 run_once(T) 持锁时可等待 ≤T 才返回；
+ *   timeout_ms>0 到期若整窗未取到锁则兜底阻塞校验，同情形可超 timeout_ms（≤ 当前轮次）。 */
 int32_t iocomm_endpoint_recv(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                              iocomm_message* out, uint64_t timeout_ms,
                              iocomm_error* err);
 
 /* 连接级拉取接收。等待至多 timeout_ms，超时 → TIMEOUT；loop 线程 → WOULD_DEADLOCK。
- * inproc 排空窗口：先返回全部残留，取空后 → DISCONNECTED（粘滞，不变回 TIMEOUT）。 */
+ * inproc 排空窗口：先返回全部残留，取空后 → DISCONNECTED（粘滞，不变回 TIMEOUT）。
+ * M1 实现状态（2026-12-15）：inproc 已接线；静态前置（STALE_HANDLE/INVALID_STATE）先于 WOULD_DEADLOCK；
+ *   等待口径与锁竞争 PARTIAL 同 iocomm_endpoint_recv；INVALID_STATE（to_endpoint 连接）经 C ABI 本切片不可达。 */
 int32_t iocomm_conn_recv(iocomm_runtime_t rt, iocomm_conn_t conn,
                          iocomm_message* out, uint64_t timeout_ms,
                          iocomm_error* err);
 
 /* 释放 recv 返回的消息（幂等）。只作用于 endpoint_recv / conn_recv 写入 *out 的消息；
- * 对回调参数调用属未定义行为。不调用也安全（下一次 recv 或对象销毁时自动覆盖）。 */
+ * 对回调参数调用属未定义行为。不调用也安全（下一次 recv 或对象销毁时自动覆盖）。
+ * M1 实现状态（2026-12-15）：已实现为幂等空操作（N-91：不是配对协议，不调用也安全）；接收槽由
+ *   下一次同对象 recv / conn_destroy / endpoint_destroy / runtime_destroy 回收；对 NULL / 栈上自造 /
+ *   已释放消息安全。 */
 void iocomm_message_release(iocomm_message* msg);
 
 /* §6.4 拉取与推送互斥：同一个接收对象上 subscribe 与 recv 二选一。

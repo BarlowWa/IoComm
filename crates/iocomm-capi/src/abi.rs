@@ -53,14 +53,14 @@ pub struct AbiError {
     pub message: [c_char; 256],
 }
 
-/// 日志回调（`iocomm.h:201`）：`void fn(void* user, int32_t level, const char* msg, uint64_t len)`。
+/// 日志回调（`iocomm.h:203`）：`void fn(void* user, int32_t level, const char* msg, uint64_t len)`。
 pub type LogFn = unsafe extern "C" fn(user: *mut c_void, level: i32, msg: *const c_char, len: u64);
 
 /// 审计回调（`iocomm.h:156`）。参数 `iocomm_audit_record*` 本批不解引用，用 `*const c_void` 占位同宽。
 /// （v1.1 才用；本批仅接受并忽略。）
 pub type AuditFn = unsafe extern "C" fn(user: *mut c_void, rec: *const c_void);
 
-/// 创建期 Runtime 配置（`iocomm.h:165-214`）。首字段 `hdr`。
+/// 创建期 Runtime 配置（`iocomm.h:165-216`）。首字段 `hdr`。
 ///
 /// 本批解码子集：`hdr` / `driver_mode` / `node_id` / `node_name`(+len) / 四个队列 + max_message_size /
 /// `default_overflow_policy` / `queue_budget_bytes` / `queue_total_bytes`。
@@ -92,7 +92,7 @@ pub struct RuntimeConfigC {
     pub queue_total_bytes: u64,
 }
 
-/// 端点创建配置（`iocomm.h:332-362`，`iocomm_endpoint_config`）。首字段 `hdr`。
+/// 端点创建配置（`iocomm.h:335-365`，`iocomm_endpoint_config`）。首字段 `hdr`。
 ///
 /// 本批解码子集：`hdr` / `name`(+len) / `listen_transport`(+len) / `listen_addr`(+len) /
 /// `flags` / `queue_limit` / `iface_index` / `overflow_policy` / `publish_local` /
@@ -130,7 +130,7 @@ pub struct EndpointConfigC {
     pub queue_budget_bytes: u64,
 }
 
-/// 运行时热重配置（`iocomm.h:253-281`，`iocomm_tune_config`）。首字段 `hdr`。
+/// 运行时热重配置（`iocomm.h:256-284`，`iocomm_tune_config`）。首字段 `hdr`。
 ///
 /// 门面 [`TuneConfig`] 只收 5 个字段（`send_queue_max` / `recv_queue_max` / `max_message_size` /
 /// `queue_budget_bytes` / `queue_total_bytes`）；其余字段（心跳 / iface / overflow / discovery /
@@ -156,6 +156,47 @@ pub struct TuneConfigC {
     pub listen_backlog: u16,
     pub queue_budget_bytes: u64,
     pub queue_total_bytes: u64,
+}
+
+/// 字节切片（`iocomm.h:61-64`，`iocomm_slice`）。`len == 0` 为空消息（`data` 可为 NULL）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SliceC {
+    pub data: *const u8,
+    pub len: u64,
+}
+
+/// 发送选项（`iocomm.h:559-567`，`iocomm_send_options`）。首字段 `hdr`。
+///
+/// `flags` 仅 `ICOMM_SEND_CLOSE_AFTER = 0x01` 已定义（未定义位 → `INVALID_ARGUMENT`）；
+/// `queue_timeout_ms` 仅异步用，同步路径忽略。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SendOptionsC {
+    pub hdr: AbiHeader,
+    pub flags: u8,
+    pub reserved8: [u8; 7],
+    pub correlation_id: u64,
+    pub queue_timeout_ms: u64,
+}
+
+/// 接收到的消息（`iocomm.h:625-639`，`iocomm_message`，**冻结布局**）。
+///
+/// 72 字节：与 `ci/abi-freeze-baseline.json` 的字段序一致（`payload@8`、`from@24`、`source_node@32`、
+/// `sequence@40`、`timestamp_ns@48`、`correlation_id@56`、`clock_synced@64`、`reserved1@65`）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MessageC {
+    pub size: u32,
+    pub reserved0: u32,
+    pub payload: SliceC,
+    pub from: u64,
+    pub source_node: u64,
+    pub sequence: u64,
+    pub timestamp_ns: u64,
+    pub correlation_id: u64,
+    pub clock_synced: u8,
+    pub reserved1: [u8; 7],
 }
 
 #[cfg(test)]
@@ -261,6 +302,51 @@ mod tests {
             );
             assert_eq!(size_of::<EndpointConfigC>(), 112);
         }
+    }
+
+    #[test]
+    fn slice_layout() {
+        let s = zeroed::<SliceC>();
+        assert_eq!(offset(&s, std::ptr::addr_of!(s.data).cast()), 0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(offset(&s, std::ptr::addr_of!(s.len).cast()), 8);
+            assert_eq!(size_of::<SliceC>(), 16);
+        }
+    }
+
+    #[test]
+    fn send_options_layout() {
+        let o = zeroed::<SendOptionsC>();
+        assert_eq!(offset(&o, std::ptr::addr_of!(o.hdr).cast()), 0);
+        assert_eq!(offset(&o, std::ptr::addr_of!(o.flags).cast()), 32);
+        assert_eq!(offset(&o, std::ptr::addr_of!(o.reserved8).cast()), 33);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(offset(&o, std::ptr::addr_of!(o.correlation_id).cast()), 40);
+            assert_eq!(
+                offset(&o, std::ptr::addr_of!(o.queue_timeout_ms).cast()),
+                48
+            );
+            assert_eq!(size_of::<SendOptionsC>(), 56);
+        }
+    }
+
+    #[test]
+    fn message_layout_matches_frozen_baseline() {
+        // 与 include/iocomm/iocomm.h:625-639 及 ci/abi-freeze-baseline.json 字段序一致（72 B，冻结）。
+        let m = zeroed::<MessageC>();
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.size).cast()), 0);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.reserved0).cast()), 4);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.payload).cast()), 8);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.from).cast()), 24);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.source_node).cast()), 32);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.sequence).cast()), 40);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.timestamp_ns).cast()), 48);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.correlation_id).cast()), 56);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.clock_synced).cast()), 64);
+        assert_eq!(offset(&m, std::ptr::addr_of!(m.reserved1).cast()), 65);
+        assert_eq!(size_of::<MessageC>(), 72);
     }
 
     #[test]

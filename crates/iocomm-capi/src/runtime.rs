@@ -83,6 +83,7 @@ pub extern "C" fn iocomm_runtime_destroy(rt: u64) {
     let _ = unsafe {
         catch(std::ptr::null_mut(), || {
             handle::destroy(rt);
+            crate::data::clear_runtime_slots(rt);
             ErrorCode::Ok
         })
     };

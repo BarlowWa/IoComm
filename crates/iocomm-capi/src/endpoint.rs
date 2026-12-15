@@ -25,7 +25,6 @@ use crate::abi::{AbiError, EndpointConfigC};
 use crate::config;
 use crate::error::{catch, catch_u32, mark_ok};
 use crate::handle;
-use crate::runtime::code;
 
 /// `int32_t iocomm_endpoint_create(iocomm_runtime_t, const iocomm_endpoint_config*, iocomm_endpoint_t*, iocomm_error*)`
 /// —— 创建本地端点并写出不透明句柄（c-abi §5.1）。
@@ -77,7 +76,14 @@ pub unsafe extern "C" fn iocomm_endpoint_destroy(rt: u64, ep: u64, err: *mut Abi
     // TODO(callback-slice): 回调落地后，回调内销毁须返回 WOULD_DEADLOCK 而非经 loop-plane 重入。
     unsafe {
         catch(err, || {
-            code(handle::with_loop(rt, |r| r.endpoint_destroy(ep)))
+            match handle::with_loop(rt, |r| r.endpoint_destroy(ep)) {
+                Ok(ErrorCode::Ok) => {
+                    crate::data::clear_slot(rt, ep);
+                    ErrorCode::Ok
+                }
+                Ok(e) => e,
+                Err(e) => e,
+            }
         })
     }
 }

@@ -34,7 +34,10 @@
 //! **端点级拉取接收 + 入站路由冻结 + 无消费者即关**（`endpoint_recv` / `conn_count`；
 //! `to_endpoint` 交付时点冻结、N-38；`conn_recv`/`conn_subscribe` 对端点级持有连接返 `INVALID_STATE`；
 //! 无消费者端点入站连接交付即关 N-24 / AC-114 ①②④）、**端点级推送接收**（`endpoint_subscribe`：端点层接管入站
-//! 成员消息经 `on_msg` 回调，与 `endpoint_recv` 共用 `to_endpoint` 路由；同端点 push/pull 二选一 §6.4；AC-104 推送投递）。
+//! 成员消息经 `on_msg` 回调，与 `endpoint_recv` 共用 `to_endpoint` 路由；同端点 push/pull 二选一 §6.4；AC-104 推送投递）、
+//! **C 数据面接线所需的只读前置**（`conn_check`/`endpoint_check`/`conn_recv_check`/`endpoint_recv_check`；
+//! `RuntimeShared::is_loop_thread` 公开给 capi 实现 `WOULD_DEADLOCK`；`connect` 支持 `ep_owner == 0` 无主连接并补
+//! `Stopped → Closed` 第一检查；`conn_recv`/`endpoint_recv` 复用各自 check 单一实现）。
 //!
 //! **未覆盖（推迟到后续增量，调用方勿据本条认为已实现）**：
 //! - **owned 模式 IO 线程**（AC-83）：`driver_mode == Owned` 在本骨架返回 [`ErrorCode::NotSupported`]。
@@ -601,7 +604,9 @@ impl RuntimeShared {
     }
 
     /// 当前线程是否为记录的 loop 线程（未记录前恒 `false`——此时同步 API 允许调用）。
-    fn is_loop_thread(&self) -> bool {
+    ///
+    /// `pub`：capi 层据此实现 C 契约的 `WOULD_DEADLOCK`（loop 线程上调用同步收发 → 自锁）。
+    pub fn is_loop_thread(&self) -> bool {
         let g = self.loop_thread.lock().unwrap_or_else(|e| e.into_inner());
         *g == Some(thread::current().id())
     }
@@ -929,14 +934,67 @@ impl Runtime {
         }
     }
 
+    /// 连接句柄的只读前置校验：非本 Runtime 存活连接 → `StaleHandle`。无副作用。
+    ///
+    /// # Errors
+    /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类非 conn。
+    pub fn conn_check(&self, conn: u64) -> Result<(), ErrorCode> {
+        self.ctx.conn(conn).map(|_| ())
+    }
+
+    /// 端点句柄的只读前置校验：非本 Runtime 存活端点 → `StaleHandle`。无副作用。
+    ///
+    /// # Errors
+    /// `StaleHandle`：句柄无效 / 已销毁 / 非本 Runtime / 种类非 endpoint。
+    pub fn endpoint_check(&self, ep: u64) -> Result<(), ErrorCode> {
+        self.ctx
+            .objects
+            .get(ep, Kind::Endpoint)
+            .map(|_| ())
+            .map_err(ErrorCode::from)
+    }
+
+    /// `conn_recv` 的只读静态前置校验（c-abi §6.3 endpoint_recv 注释末段：静态前置先于线程检测）：
+    /// `StaleHandle`｜`InvalidState`（`to_endpoint` 或 `recv_cb` 已设）。无副作用。
+    ///
+    /// # Errors
+    /// `StaleHandle`：非 conn 句柄/已失效；`InvalidState`：该连接已由端点级接收持有或已 `conn_subscribe`。
+    pub fn conn_recv_check(&self, conn: u64) -> Result<(), ErrorCode> {
+        let c = self.ctx.conn(conn)?;
+        if c.to_endpoint || c.recv_cb.is_some() {
+            return Err(ErrorCode::InvalidState);
+        }
+        Ok(())
+    }
+
+    /// `endpoint_recv` 的只读静态前置校验：`StaleHandle`｜`InvalidState`（该端点已启用推送
+    /// `endpoint_subscribe`，推/拉二选一 §6.4）。无副作用（不启用拉取模式）。
+    ///
+    /// # Errors
+    /// `StaleHandle`：非本 Runtime 存活端点；`InvalidState`：该端点已启用推送。
+    pub fn endpoint_recv_check(&self, ep: u64) -> Result<(), ErrorCode> {
+        self.ctx
+            .objects
+            .get(ep, Kind::Endpoint)
+            .map_err(ErrorCode::from)?;
+        if self.ctx.ep_on_msg.contains_key(&ep) {
+            return Err(ErrorCode::InvalidState);
+        }
+        Ok(())
+    }
+
     /// 建立 inproc 出站连接并返回连接句柄。
     ///
     /// **manual 约束**：`connect` 在该 Runtime 首次 `run_once` / `run_for` 之前调用（否则当前线程已是 loop
     /// 线程 → `WouldDeadlock`，§5.2 manual 建连建议用 `connect_async`，本增量未实现）。
     ///
+    /// `ep_owner == 0`：连接不属于任何端点（c-abi:942；`Conn.owner_ep = None`，不进入任何端点扇出集合）；
+    /// 非 0 时须为本 Runtime 的存活端点并登记为该端点的扇出成员。
+    ///
     /// # Errors
+    /// - `Closed`：Runtime 已 `Stopped`（§3.2.1 写操作封闭列举含 `connect`；第一检查，先于下列各条）；
     /// - `NotSupported`：`transport != "inproc"`（其余传输随各自子系统落地）；
-    /// - `StaleHandle`：`ep_owner` 非本 Runtime 的存活端点；
+    /// - `StaleHandle`：`ep_owner` 非 0 且非本 Runtime 的存活端点；
     /// - `WouldDeadlock`：在 loop 线程上调用；
     /// - `Disconnected`：`addr` 无对应监听端点；
     /// - `ResourceExhausted`：句柄表已达 `max_handles`（无法分配连接句柄）；
@@ -948,14 +1006,22 @@ impl Runtime {
         addr: &str,
         _timeout_ms: u64,
     ) -> Result<u64, ErrorCode> {
+        if self.shared.state() == RuntimeState::Stopped {
+            return Err(ErrorCode::Closed);
+        }
         if transport != crate::endpoint::TRANSPORT_INPROC {
             return Err(ErrorCode::NotSupported);
         }
-        // ep_owner 必须是本 Runtime 的存活端点（§5.2 归属本地端点）。
-        self.ctx
-            .objects
-            .get(ep_owner, Kind::Endpoint)
-            .map_err(ErrorCode::from)?;
+        // ep_owner != 0 时必须是本 Runtime 的存活端点（§5.2 归属本地端点）；0 = 不属于任何端点。
+        let owner_ep = if ep_owner == 0 {
+            None
+        } else {
+            self.ctx
+                .objects
+                .get(ep_owner, Kind::Endpoint)
+                .map_err(ErrorCode::from)?;
+            Some(ep_owner)
+        };
         if self.shared.is_loop_thread() {
             return Err(ErrorCode::WouldDeadlock);
         }
@@ -975,7 +1041,7 @@ impl Runtime {
             recv_cb: None,
             peer_node_id: route.peer_node_id,
             recv_id: out_recv_id,
-            owner_ep: Some(ep_owner),
+            owner_ep,
             // 出站连接的入站消息永远由本连接的 conn_recv/conn_subscribe 消费（端点级接收只覆盖入站成员）。
             to_endpoint: false,
             send_seq: 0,
@@ -995,8 +1061,11 @@ impl Runtime {
             let _ = self.ctx.objects.remove(conn_h, Kind::Conn);
             return Err(ErrorCode::Internal);
         }
-        // spawn 成功后登记为本端点（ep_owner）的成员（扇出集合）。失败回滚时尚未登记，无需回滚 members。
-        self.ctx.members.entry(ep_owner).or_default().push(conn_h);
+        // spawn 成功后登记为所属端点（ep_owner != 0）的成员（扇出集合）。失败回滚时尚未登记，无需回滚 members。
+        // `ep_owner == 0`（无主连接）不进入任何端点扇出集合。
+        if let Some(ep) = owner_ep {
+            self.ctx.members.entry(ep).or_default().push(conn_h);
+        }
         Ok(conn_h)
     }
 
@@ -1096,15 +1165,10 @@ impl Runtime {
     /// - `Disconnected`：对端已消失且接收队列已排空；
     /// - `StaleHandle`：非 conn 句柄/已失效。
     pub fn conn_recv(&mut self, conn: u64) -> Result<Option<Message>, ErrorCode> {
+        // 静态前置（单一实现：与 capi 共用 `conn_recv_check`）。
+        self.conn_recv_check(conn)?;
         let (item, peer_node_id) = {
             let c = self.ctx.conn(conn)?;
-            // 端点级持有（N-38）：消息进端点队列，连接级 recv 返 INVALID_STATE（不双投）。
-            if c.to_endpoint {
-                return Err(ErrorCode::InvalidState);
-            }
-            if c.recv_cb.is_some() {
-                return Err(ErrorCode::InvalidState);
-            }
             (c.recv.try_recv(), c.peer_node_id)
         };
         match item {
@@ -1186,14 +1250,8 @@ impl Runtime {
     ///
     /// `endpoint_recv` 属只读白名单（§3.2.1 :210），Stopped 下**不**返回 `Closed`（用于排空）。
     pub fn endpoint_recv(&mut self, ep: u64) -> Result<Option<Message>, ErrorCode> {
-        self.ctx
-            .objects
-            .get(ep, Kind::Endpoint)
-            .map_err(ErrorCode::from)?;
-        // 推/拉二选一（§6.4）：本端点已启用推送 → 拉取不可用（先 subscribe 再 recv）。
-        if self.ctx.ep_on_msg.contains_key(&ep) {
-            return Err(ErrorCode::InvalidState);
-        }
+        // 静态前置（单一实现：与 capi 共用 `endpoint_recv_check`；推/拉二选一 §6.4）。
+        self.endpoint_recv_check(ep)?;
         // 启用端点级拉取接收（幂等）：此后交付的入站成员路由到端点（install_inbound 据此冻结 to_endpoint）。
         self.ctx.ep_recv_mode.insert(ep);
         self.ctx.ep_pull_mode.insert(ep);
@@ -2510,6 +2568,115 @@ mod tests {
             rt.connect(owner, "inproc", "x", 0),
             Err(ErrorCode::WouldDeadlock)
         );
+    }
+
+    #[test]
+    fn connect_ep_owner_zero_is_ownerless_and_not_fanned_out() {
+        // ep_owner == 0：无主连接（c-abi:942）——成功建连、不属任何端点扇出集合；
+        // 端点内其他已归属连接仍正常扇出（out_delivered 不因无主连接变化）。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let addr = uniq("own0");
+        let svc = rt
+            .endpoint_create(&inproc_cfg(&uniq("svc"), &addr))
+            .unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("owner"))).unwrap();
+        let inbound = Arc::new(Mutex::new(None::<u64>));
+        let cb = Arc::clone(&inbound);
+        assert_eq!(
+            rt.endpoint_accept(svc, move |_local, conn, _peer| {
+                *cb.lock().unwrap() = Some(conn);
+            }),
+            ErrorCode::Ok
+        );
+        // 建连先于首次 run_once。
+        let owned = rt.connect(owner, "inproc", &addr, 0).unwrap();
+        let ownerless = rt.connect(0, "inproc", &addr, 0).unwrap();
+        drive_until(&mut rt, || inbound.lock().unwrap().is_some());
+        // 无主连接能发送（对端经端点接收队列收）。
+        assert_eq!(rt.conn_send(ownerless, b"hi"), Ok(()));
+        // owner 端点扇出集合只有 owned 连接（1 条），不因无主连接增加。
+        assert_eq!(rt.endpoint_send(owner, b"fan", 0), Ok(1));
+        // 无主连接不属于任何端点：销毁 owner 后成员数 0。
+        assert_eq!(rt.conn_destroy(owned), ErrorCode::Ok);
+        assert_eq!(rt.conn_count(owner), Ok(0));
+        // 无主连接自身仍可被销毁（正常句柄）。
+        assert_eq!(rt.conn_destroy(ownerless), ErrorCode::Ok);
+    }
+
+    #[test]
+    fn connect_on_stopped_is_closed_first() {
+        // Stopped → Closed，且为第一检查（先于 NotSupported / StaleHandle / WouldDeadlock）。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let owner = rt.endpoint_create(&ep_cfg(&uniq("owner"))).unwrap();
+        assert_eq!(rt.stop(0), ErrorCode::Ok);
+        assert_eq!(rt.connect(owner, "inproc", "x", 0), Err(ErrorCode::Closed));
+        assert_eq!(rt.connect(0, "inproc", "x", 0), Err(ErrorCode::Closed));
+        assert_eq!(rt.connect(0, "tcp", "x", 0), Err(ErrorCode::Closed));
+        assert_eq!(
+            rt.connect(0xDEAD_BEEF, "inproc", "x", 0),
+            Err(ErrorCode::Closed)
+        );
+    }
+
+    #[test]
+    fn recv_checks_report_stale_and_invalid_state() {
+        // conn_recv_check / endpoint_recv_check 的只读前置（无副作用：endpoint_recv_check 不启用拉取模式）。
+        let mut rt = make(valid(), leak_alloc()).unwrap();
+        let (out, _inp) = self_connected(&mut rt, &uniq("chk"));
+        assert_eq!(rt.conn_recv_check(out), Ok(()));
+        assert_eq!(rt.conn_check(out), Ok(()));
+        assert_eq!(rt.endpoint_check(out), Err(ErrorCode::StaleHandle));
+        assert_eq!(rt.conn_recv_check(0xDEAD_BEEF), Err(ErrorCode::StaleHandle));
+        assert_eq!(
+            rt.endpoint_recv_check(0xDEAD_BEEF),
+            Err(ErrorCode::StaleHandle)
+        );
+        // 端点：存活 → Ok；endpoint_recv_check 不置 ep_recv_mode。
+        let svc = rt
+            .endpoint_create(&inproc_cfg(&uniq("svc2"), &uniq("chk2")))
+            .unwrap();
+        assert_eq!(rt.endpoint_recv_check(svc), Ok(()));
+        // check 不得有副作用（若误启用了拉取模式，随后 endpoint_subscribe 会因推/拉互斥 → InvalidState）。
+        assert_eq!(
+            rt.endpoint_subscribe(svc, |_m| {}),
+            ErrorCode::Ok,
+            "check 不得启用拉取模式"
+        );
+        // 推送已启用 → endpoint_recv_check / endpoint_recv → InvalidState。
+        let push_ep = rt
+            .endpoint_create(&inproc_cfg(&uniq("svc3"), &uniq("chk3")))
+            .unwrap();
+        assert_eq!(rt.endpoint_subscribe(push_ep, |_m| {}), ErrorCode::Ok);
+        assert_eq!(
+            rt.endpoint_recv_check(push_ep),
+            Err(ErrorCode::InvalidState)
+        );
+        assert_eq!(
+            rt.endpoint_recv(push_ep).err(),
+            Some(ErrorCode::InvalidState)
+        );
+        // conn_recv_check：to_endpoint → InvalidState（入站成员经公开 API endpoint_accept 捕获）。
+        // 端点级拉取启用后交付的入站成员（to_endpoint = true）；独立 Runtime：connect 须先于首次 run_once。
+        let mut rt2 = make(valid(), leak_alloc()).unwrap();
+        let addr4 = uniq("chk4");
+        let listener = rt2
+            .endpoint_create(&inproc_cfg(&uniq("svc4"), &addr4))
+            .unwrap();
+        let inbound = Arc::new(Mutex::new(None::<u64>));
+        let cb = Arc::clone(&inbound);
+        assert_eq!(
+            rt2.endpoint_accept(listener, move |_local, conn, _peer| {
+                *cb.lock().unwrap() = Some(conn);
+            }),
+            ErrorCode::Ok
+        );
+        assert_eq!(rt2.endpoint_recv(listener).unwrap(), None, "首调启用拉取");
+        let owner4 = rt2.endpoint_create(&ep_cfg(&uniq("owner4"))).unwrap();
+        let _child = rt2.connect(owner4, "inproc", &addr4, 0).unwrap();
+        drive_until(&mut rt2, || inbound.lock().unwrap().is_some());
+        let m = inbound.lock().unwrap().unwrap();
+        assert_eq!(rt2.conn_recv_check(m), Err(ErrorCode::InvalidState));
+        assert_eq!(rt2.conn_recv(m).err(), Some(ErrorCode::InvalidState));
     }
 
     #[test]

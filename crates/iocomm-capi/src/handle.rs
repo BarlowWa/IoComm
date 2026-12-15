@@ -160,6 +160,20 @@ pub fn with_loop<R>(h: u64, f: impl FnOnce(&mut Runtime) -> R) -> Result<R, Erro
     Ok(f(rt))
 }
 
+/// 同 [`with_loop`]，但**非阻塞取锁**：`loop_plane.try_lock()` 失败（另一线程正处 `run_once(T)` 内）
+/// → `Ok(None)`（**锁忙**，闭包未执行、未做任何检查）；成功 → `Ok(Some(f(rt)))`；rt 句柄无效 → `Err(StaleHandle)`
+/// （`lookup` 只取注册表锁、不经 loop-plane）。供 recv 轮询等待使用。
+pub fn try_with_loop<R>(h: u64, f: impl FnOnce(&mut Runtime) -> R) -> Result<Option<R>, ErrorCode> {
+    let entry = lookup(h)?;
+    let mut plane = match entry.loop_plane.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+    };
+    let rt = plane.0.as_mut().ok_or(ErrorCode::StaleHandle)?;
+    Ok(Some(f(rt)))
+}
+
 /// 销毁：置 destroyed → 取走 entry → 代际 +1 → 释放表锁 → 取 loop_plane 中 Runtime 并 drop（释放标签）。
 /// 幂等（无此句柄 / 代际不符即无操作）。**绝不持表锁 drop Runtime**。
 pub fn destroy(h: u64) {

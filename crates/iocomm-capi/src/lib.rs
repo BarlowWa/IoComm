@@ -3,13 +3,18 @@
 //! 职责（架构 §2）：C ABI，产出 `staticlib` / `cdylib`。依赖 `iocomm`（门面）+ `core`（错误码）。
 //! 对外契约是 `include/iocomm/iocomm.h`（C 头为权威，c-abi.md §3）。
 //!
-//! ## 已导出（21 个）：运行时控制面 + 端点对象层（含查询 API）
+//! ## 已导出（28 个）：控制面 + 端点对象层 + 数据面收发（导出 21→28）
 //!
-//! - **运行时控制面**（10）：`runtime_{create,destroy,start,stop,drain,run_once,run_for,wakeup,node_id,node_name}`；
-//!   加版本/错误串 `strerror`、`version_string`、`abi_version`（3）。
-//! - **端点对象层**：`runtime_reconfigure`（第 11 个 `runtime_*`）+ `endpoint_{create,destroy,count}`（3）；
-//!   查询 API `endpoint_{lookup,get,name_state}`（3）；原始监听地址 `endpoint_local_addr`（1）。
-//!   合计 `endpoint_*` 7 + `runtime_*` 11 + `strerror`/`version_string`/`abi_version` 3 = **21**。
+//! - **运行时控制面**（10 + 版本/错误串 3）：`runtime_{create,destroy,start,stop,drain,run_once,run_for,wakeup,node_id,node_name}`
+//!   + `strerror`、`version_string`、`abi_version`；加 `runtime_reconfigure`（第 11 个 `runtime_*`）——
+//!     合计 `runtime_*` 11 + 版本/错误串 3 = **14**。
+//!
+//! - **端点对象层**（7）：`endpoint_{create,destroy,count,lookup,get,name_state,local_addr}`。
+//! - **数据面**（7，2026-12-15 新增）：`iocomm_connect`、`iocomm_conn_send`、`iocomm_endpoint_send`、
+//!   `iocomm_conn_recv`、`iocomm_endpoint_recv`、`iocomm_conn_destroy`、`iocomm_message_release`
+//!   （inproc 已接线；口径与 PARTIAL 见 `data` 模块文档与 `iocomm.h` 各函数 M1 注释）。
+//!
+//! 合计 14 + 7 + 7 = **28**。
 //!
 //! 共用地基：`iocomm_error` 填充、opaque 句柄（`!Send` Runtime 的两平面注册表）、`catch_unwind` 包裹、ABI 头校验。
 //!
@@ -30,8 +35,10 @@
 //!   （见行内 `TODO(socket-slice)` / `TODO(callback-slice)`）。
 //!
 //! ## 未覆盖（PARTIAL，调用方勿据本条认为已实现）
-//! - `endpoint_set_overflow/accept/send(_async)/recv/condition_subscribe`
-//!   与连接 / 收发 / 订阅 / 发现 / 监控全部函数——后续切片。
+//! - `endpoint_set_overflow`/`endpoint_accept`/`endpoint_condition_subscribe`、订阅面（`subscribe`/
+//!   `conn_subscribe`/`unsubscribe`、`*_condition_subscribe`）、`*_send_async`/`send_cancel`、
+//!   `conn_close_graceful`/`conn_abort`/`conn_retain`/`conn_count`/`conn_get`，以及发现 / 监控全部函数——后续切片
+//!   （数据面同步收发 7 个已于 2026-12-15 接线，见上）。
 //! - `endpoint_local_addr` 已接线，但 **tcp/unix/pipe 监听端点返回配置的原始 `listen_addr`**（bind 未落地，
 //!   端口 0 不做实际替换）——FR-8.12 对该三类的完整语义随 bind 落地。
 //! - owned 模式：门面 `Runtime::new` 对 `Owned` 返 `NotSupported`，C 层转发。
@@ -42,6 +49,7 @@
 /// C ABI 公开类型（`#[repr(C)]`），与 `iocomm.h` 逐字段对齐。集成测试亦经此引用以构造入参/断言布局。
 pub mod abi;
 mod config;
+mod data;
 mod endpoint;
 mod error;
 mod handle;
