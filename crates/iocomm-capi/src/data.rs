@@ -15,7 +15,8 @@
 //!   阻塞 `with_loop` 终读（锁空闲时立即取锁；有消息即返回，空才 `TIMEOUT`；前置错误码原样返回）。
 //!   **PARTIAL**：另一线程 `run_once(T)` 持 loop-plane 锁时，`timeout_ms==0` 可等待 ≤T 才返回；
 //!   `timeout_ms>0` 的到期终读可令总等待超 `timeout_ms`（≤ 当前轮次）。`SystemClock` 直读（不经门面可注入
-//!   `Clock`），故等待超时不可由测试假时钟推进。
+//!   `Clock`），故等待超时不可由测试假时钟推进。loop-plane 用 FIFO 公平锁（`handle::FairMutex`）：
+//!   紧循环 `run_once` 不会饿死同步调用方（无跨轮次无界等待）。
 //! - **`conn_destroy`**：经 loop-plane 同步互斥（同 `endpoint_destroy` 先例）；另一线程 `run_once(T)` 期间
 //!   可等待 ≤T（**PARTIAL**，非严格「不阻塞」）。无 loop 线程检查（本切片无回调通路，`WOULD_DEADLOCK`
 //!   不可触发）。

@@ -7,7 +7,7 @@
 //! （架构 §3.3）。因此本注册表把每个 Runtime 拆成两个平面：
 //!
 //! - **状态面**：`Entry.shared`（`Arc<RuntimeShared>`）——任意线程读、调控制方法。
-//! - **loop 面**：`Entry.loop_plane`（`Mutex<LoopPlane(Option<Runtime>)>`）——仅 loop 线程操作（run_once/run_for/destroy）。
+//! - **loop 面**：`Entry.loop_plane`（`FairMutex<LoopPlane(Option<Runtime>)>`，FIFO 公平锁）——仅 loop 线程操作（run_once/run_for/destroy）。
 //!
 //! ## 句柄编码与代际（与 `iocomm_core::handle` 同语义；core 的编解码是 `pub(crate)`，此处本地复制）
 //!
@@ -22,8 +22,9 @@
 //! 持表锁：置 `destroyed=true`（SeqCst）→ 取走 `entry` → 代际 +1 → 释放表锁 → 再锁 `loop_plane`、
 //! `take()` 出 `Runtime` 并 drop（标签在门面 `Drop` 中恰好释放一次）。
 
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use facade::runtime::{Runtime, RuntimeShared};
 use iocomm_core::error::ErrorCode;
@@ -52,11 +53,112 @@ fn unpack(h: u64) -> (u32, u32, u32) {
 
 // ── 注册表 ──
 
-/// `!Send` 的 Runtime 的持有槽。仅经 `Entry.loop_plane` 的 Mutex 访问（架构 §3.3：loop 面仅 loop 线程）。
+/// FIFO 公平互斥锁（取号 + 条件变量；值在持票者手中，零 `unsafe`）。
+///
+/// **为什么不用 `std::sync::Mutex`**：std 的 `Mutex` 不保证公平（Linux futex 与 Windows SRW 都可能让
+/// 刚解锁的持有者立刻抢回）。capi 的 driver 线程以紧循环 `while !stop { run_once(1) }` 驱动 loop 时，
+/// 每次 `run_once` 都要经 `loop_plane.lock()`；另一线程的 `with_loop`（如 `conn_recv`/`endpoint_count`）
+/// 会被饿到秒级——CI 实测 `recv(50ms)` 等待 2.29s（`data_abi::recv_timeout_not_dragged_by_short_loop_rounds`
+/// 失败），本机 5000 次采样 max 922ms。
+///
+/// 本锁按到达顺序交接：取号 `next`，持有者的「完成席位」`serving` 递增后把值交还并唤醒等待者；
+/// `next > serving` 表示有持有者或在排队。一旦有人排队，刚释放的线程必须重新取号排到队尾，不会插队；
+/// `try_lock` 在有排队者时也拒绝。单等待者时被饿的上界 = 当前持有者剩余临界区（对 loop-plane 就是
+/// 当前 `run_once(T)` 轮次 ≤ T）；若其前面另有 k−1 个排队者，则上界为 k 个临界区（≤ k·T）——仍是有界的
+/// FIFO 公平等待，不存在紧循环导致的跨轮次无界饥饿。
+struct FairMutex<T> {
+    state: Mutex<FairState<T>>,
+    cv: Condvar,
+}
+
+struct FairState<T> {
+    /// 下一个待发号（`next == serving` ⇒ 空闲且无人排队）。
+    next: u64,
+    /// 当前持票号。
+    serving: u64,
+    /// 锁保护的裸值；持票者持有期间为 `None`（值在 [`FairGuard`] 内）。
+    value: Option<T>,
+}
+
+impl<T> FairMutex<T> {
+    fn new(v: T) -> Self {
+        Self {
+            state: Mutex::new(FairState {
+                next: 0,
+                serving: 0,
+                value: Some(v),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// 阻塞取锁：取号排队，等 `serving` 轮到自己（FIFO）。
+    fn lock(&self) -> FairGuard<'_, T> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let my = s.next;
+        s.next += 1;
+        while s.serving != my {
+            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        let value = s.value.take().expect("持票期间值必在 state 中");
+        FairGuard {
+            lock: self,
+            value: Some(value),
+        }
+    }
+
+    /// 非阻塞取锁：仅当锁空闲且**无人排队**时成功（有排队者返回 `None`，不插队）。
+    fn try_lock(&self) -> Option<FairGuard<'_, T>> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.next != s.serving {
+            return None;
+        }
+        s.next += 1;
+        let value = s.value.take().expect("空闲期间值必在 state 中");
+        Some(FairGuard {
+            lock: self,
+            value: Some(value),
+        })
+    }
+}
+
+/// [`FairMutex`] 的守卫：持票期间提供 `&T` / `&mut T`；drop 时把值交还并递增 `serving`、唤醒等待者。
+struct FairGuard<'a, T> {
+    lock: &'a FairMutex<T>,
+    value: Option<T>,
+}
+
+impl<T> Deref for FairGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("guard 存活期间值必在")
+    }
+}
+
+impl<T> DerefMut for FairGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("guard 存活期间值必在")
+    }
+}
+
+impl<T> Drop for FairGuard<'_, T> {
+    fn drop(&mut self) {
+        let value = self.value.take().expect("guard 只能 drop 一次");
+        let mut s = self.lock.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.value = Some(value);
+        s.serving += 1;
+        drop(s);
+        // `notify_all` 而非 `notify_one`：Condvar 不能按票号定向唤醒；只唤醒一个可能叫错号
+        // （`serving` 对应的等待者被跳过会死锁）。惊群只发生在多名排队者并存时，换正确性值得。
+        self.lock.cv.notify_all();
+    }
+}
+
+/// `!Send` 的 Runtime 的持有槽。仅经 `Entry.loop_plane` 的公平锁访问（架构 §3.3：loop 面仅 loop 线程）。
 struct LoopPlane(Option<Runtime>);
 
 // SAFETY: `LoopPlane` 内含 `!Send` 的 Runtime，但 run_once/run_for/destroy 只在 loop 线程操作它（架构 §3.3），
-// 且所有访问都经 `Mutex<LoopPlane>`（互斥 + 内存序保证），跨线程传递 Box 引用本身不引入数据竞争。
+// 且所有访问都经 `FairMutex<LoopPlane>`（互斥 + 内存序保证），跨线程传递值本身不引入数据竞争。
 // 「仅在 loop 线程调用」是调用方契约（§3.3：违反属 UB，库不检测），本层不做线程 ID 断言。
 unsafe impl Send for LoopPlane {}
 
@@ -66,8 +168,8 @@ pub(crate) struct Entry {
     label: u32,
     /// 状态面（Send+Sync，任意线程控制）。
     shared: Arc<RuntimeShared>,
-    /// loop 面（!Send，仅 loop 线程经 Mutex 访问）。
-    loop_plane: Mutex<LoopPlane>,
+    /// loop 面（!Send，仅 loop 线程经 FIFO 公平锁访问）。
+    loop_plane: FairMutex<LoopPlane>,
     /// 销毁标志。**每个 capi 入口都须先查**——`RuntimeShared` 的只读 getter 不查它，
     /// 故不能只依赖门面转发（见 destroy 注释）。
     destroyed: AtomicBool,
@@ -117,7 +219,7 @@ pub fn insert(rt: Runtime) -> Result<u64, ErrorCode> {
     let entry = Arc::new(Entry {
         label,
         shared,
-        loop_plane: Mutex::new(LoopPlane(Some(rt))),
+        loop_plane: FairMutex::new(LoopPlane(Some(rt))),
         destroyed: AtomicBool::new(false),
     });
     table[idx].entry = Some(entry);
@@ -155,20 +257,19 @@ pub fn with_state<R>(h: u64, f: impl FnOnce(&RuntimeShared) -> R) -> Result<R, E
 /// 在 loop 面上执行 `f`（**仅 loop 线程**；调用方保证）。句柄无效 / 已销毁 → `StaleHandle`。
 pub fn with_loop<R>(h: u64, f: impl FnOnce(&mut Runtime) -> R) -> Result<R, ErrorCode> {
     let entry = lookup(h)?;
-    let mut plane = entry.loop_plane.lock().unwrap_or_else(|e| e.into_inner());
+    let mut plane = entry.loop_plane.lock();
     let rt = plane.0.as_mut().ok_or(ErrorCode::StaleHandle)?;
     Ok(f(rt))
 }
 
-/// 同 [`with_loop`]，但**非阻塞取锁**：`loop_plane.try_lock()` 失败（另一线程正处 `run_once(T)` 内）
+/// 同 [`with_loop`]，但**非阻塞取锁**：`loop_plane.try_lock()` 失败（锁被占用或有人排队）
 /// → `Ok(None)`（**锁忙**，闭包未执行、未做任何检查）；成功 → `Ok(Some(f(rt)))`；rt 句柄无效 → `Err(StaleHandle)`
 /// （`lookup` 只取注册表锁、不经 loop-plane）。供 recv 轮询等待使用。
 pub fn try_with_loop<R>(h: u64, f: impl FnOnce(&mut Runtime) -> R) -> Result<Option<R>, ErrorCode> {
     let entry = lookup(h)?;
     let mut plane = match entry.loop_plane.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Some(g) => g,
+        None => return Ok(None),
     };
     let rt = plane.0.as_mut().ok_or(ErrorCode::StaleHandle)?;
     Ok(Some(f(rt)))
@@ -203,12 +304,7 @@ pub fn destroy(h: u64) {
         entry
     };
     // 2) 释放表锁后，再取 loop_plane 中的 Runtime 并 drop（标签经门面 Drop 释放一次）。
-    let rt = entry
-        .loop_plane
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .0
-        .take();
+    let rt = entry.loop_plane.lock().0.take();
     drop(rt);
 }
 

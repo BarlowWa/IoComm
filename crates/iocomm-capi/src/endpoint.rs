@@ -3,7 +3,7 @@
 //!
 //! 端点句柄直接复用门面 `HandleTable` 产出的 `u64`（含 Runtime 标签 + 代际），capi **不设**第二套
 //! endpoint 注册表——门面所有 endpoint 操作都在 `&mut Runtime`（loop 面）上，经 [`handle::with_loop`] 串行调用：
-//! loop-plane 的 `Mutex` 保证与同线程 `run_once` 错开，跨线程调用者被串行化（强于契约、非放宽）。
+//! loop-plane 的 FIFO 公平锁保证与同线程 `run_once` 错开，跨线程调用者被串行化（强于契约、非放宽）。
 //!
 //! 模式：入口闭包返回 [`ErrorCode`]；`create` 对「成功才写 `out_ep`」先算 `Result`、**成功后才写**出参。
 //! 无 `err` 通道的 `count` 经 [`crate::error::catch_u32`] 防 panic 穿越（panic → `0`）。
