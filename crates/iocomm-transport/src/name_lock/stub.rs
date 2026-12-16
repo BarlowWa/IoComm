@@ -9,8 +9,17 @@ use iocomm_core::error::ErrorCode;
 use super::NameState;
 
 /// 占位锁：无 OS 级占名；跨进程唯一性不在本平台成立。
+///
+/// 显式实现 `Drop`（空操作）：父模块 `NameLockGuard::drop` 无条件 `drop(os)`，而 clippy
+/// `drop_non_drop`（`-D warnings`）会拒绝「对无 `Drop` 实现的值调用 `drop`」——macOS CI
+/// 就因单元结构体没有 `Drop` 而挂。补空 `Drop` 让三平台的 `OsLock` 都有 `Drop`，父模块
+/// 无需平台 `cfg` 或 `allow`。
 #[derive(Debug)]
 pub(crate) struct OsLock;
+
+impl Drop for OsLock {
+    fn drop(&mut self) {}
+}
 
 impl OsLock {
     /// 恒成功（唯一性仅由父模块本地表在单实例内保证）。`name` 不使用。
