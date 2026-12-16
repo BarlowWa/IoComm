@@ -234,7 +234,7 @@ const char* iocomm_strerror(int32_t code);  /* 静态存储期，不要 free。
 | `iocomm_endpoint_send`（**扇出**） | 同上，另加 `NO_RECEIVER`（该端点当前无成员连接，见 §6.1）。**M1 实现状态（2026-12-15）**：inproc 已接线；`CLOSE_AFTER` → `INVALID_ARGUMENT`（§6.2 `ICOMM_SEND_CLOSE_AFTER` 注释）；`correlation_id` 透传；无发送队列、`timeout_ms` 忽略（PARTIAL）；`INVALID_STATE` 不可触发 |
 | `iocomm_conn_send_async` / `iocomm_endpoint_send_async` | 同步返回：`STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`、`TOO_LARGE`、`CLOSED`、`RESOURCE_EXHAUSTED`（`op_id` 空间耗尽，见 §6.2）、`INTERNAL`；其余走 `on_done`。**无 `WOULD_DEADLOCK`**——同 `connect_async`，异步入口只入队、不阻塞 loop（2026-12-02 N-102） |
 | `iocomm_send_cancel` | `STALE_HANDLE`、`NOT_FOUND`（op 已完成）、`INVALID_ARGUMENT`、`INTERNAL` |
-| `iocomm_endpoint_recv` / `iocomm_conn_recv` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（已 subscribe；**`conn_recv` 另有「该连接已由端点级订阅 / 拉取持有」——此时路由在端点队列，且该情形 `err` 照常填充**，见 §6.4）、**`DISCONNECTED`（仅 `conn_recv` 的返回码，且仅 inproc 排空窗口：连接已断开且可交付残留已取空——先取空、再报此码，2026-11-13；tcp 上 `conn_recv` 不返回它，重连期间句柄有效、`conn_recv` 按 FIFO 正常返回；与 `on_done(DISCONNECTED)` 是不同通道，后者见 §5.2 取消表）**、`TIMEOUT`、`WOULD_DEADLOCK`、`INTERNAL`。**无 `CLOSED`**——`*_recv` 在 Stopped 下仍可用（属 §4 只读白名单，用于排空在途入站，2026-12-01 N-94）。**M1 实现状态（2026-12-15）**：inproc 已接线（拉取）；静态前置（`STALE_HANDLE`/`INVALID_STATE`）先于 `WOULD_DEADLOCK`；等待为轮询等待（`SystemClock` 判截止、1 ms 间隔）——**PARTIAL**：`timeout_ms == 0` 走阻塞单次，另一线程 `run_once(T)` 持 loop-plane 锁时可等待 ≤T 才返回；`timeout_ms > 0` 到期若整窗未取得锁则兜底阻塞校验，同情形可超 `timeout_ms`（≤ 当前轮次）；`endpoint_recv` 首调/任何 `TIMEOUT` 路径都已成功执行过门面 `endpoint_recv`（拉取模式必然启用）；`conn_recv` 的 `INVALID_STATE`（`to_endpoint` 连接）经 C ABI 本切片不可达（无 accept 回调/`conn_get`）；`SystemClock` 直读，不可注入假时钟 |
+| `iocomm_endpoint_recv` / `iocomm_conn_recv` | `STALE_HANDLE`、`INVALID_ARGUMENT`、`INVALID_STATE`（已 subscribe；**`conn_recv` 另有「该连接已由端点级订阅 / 拉取持有」——此时路由在端点队列，且该情形 `err` 照常填充**，见 §6.4）、**`DISCONNECTED`（仅 `conn_recv` 的返回码，且仅 inproc 排空窗口：连接已断开且可交付残留已取空——先取空、再报此码，2026-11-13；tcp 上 `conn_recv` 不返回它，重连期间句柄有效、`conn_recv` 按 FIFO 正常返回；与 `on_done(DISCONNECTED)` 是不同通道，后者见 §5.2 取消表）**、`TIMEOUT`、`WOULD_DEADLOCK`、`INTERNAL`。**无 `CLOSED`**——`*_recv` 在 Stopped 下仍可用（属 §4 只读白名单，用于排空在途入站，2026-12-01 N-94）。**M1 实现状态（2026-12-15）**：inproc 已接线（拉取）；静态前置（`STALE_HANDLE`/`INVALID_STATE`）先于 `WOULD_DEADLOCK`；等待为轮询等待（`SystemClock` 判截止、1 ms 间隔）——**PARTIAL**：`timeout_ms == 0` 走阻塞单次，另一线程 `run_once(T)` 持 loop-plane 锁时可等待 ≤T 才返回；`timeout_ms > 0` 到期无条件做一次阻塞终读（锁空闲时立即取锁；有消息即返回，空才 TIMEOUT），同情形可超 `timeout_ms`（≤ 当前轮次；`TIMEOUT` 仅当终读时队列为空，不因锁忙假超时）；`endpoint_recv` 首调/任何 `TIMEOUT` 路径都已成功执行过门面 `endpoint_recv`（拉取模式必然启用）；`conn_recv` 的 `INVALID_STATE`（`to_endpoint` 连接）经 C ABI 本切片不可达（无 accept 回调/`conn_get`）；`SystemClock` 直读，不可注入假时钟 |
 | `iocomm_discovery_start` | `STALE_HANDLE`、`INVALID_ARGUMENT`（含 **seed 格式非法**——非 0 port / 空 host / 解析失败 / 长度 > 255 B / `seed_count > 0` 而 `seeds` 为 NULL，见 `discovery_config.seeds` 注释）、`ALREADY_EXISTS`（已启动）、`NOT_SUPPORTED`、`RESOURCE_EXHAUSTED`、`INTERNAL` |
 | `iocomm_discovery_stop` | `STALE_HANDLE`、`INVALID_STATE`（未启动）、`TIMEOUT`（`timeout_ms > 0` 等满仍未收敛）、`WOULD_DEADLOCK`（**`timeout_ms > 0` 且在 loop 线程 / 回调内**——它要等在途发现 I/O 收敛，等待即自锁；`timeout_ms == 0` 不等待、**不返回此码**，口径同 `runtime_stop`/`drain`）、`INTERNAL`。**无 `WOULD_BLOCK`**——此前列了但全文无触发定义（2026-12-02 N-106 删）；`WOULD_DEADLOCK` 由 2026-12-02 N-103 补 |
 | `iocomm_discovery_snapshot_take` | `STALE_HANDLE`、`RESOURCE_EXHAUSTED`、`INTERNAL` |
@@ -1599,8 +1599,10 @@ int32_t iocomm_unsubscribe(iocomm_runtime_t rt, iocomm_subscription_t sub,
  * 它是**静态前置条件**检查，先于线程检测（与 §3.2.1「参数校验先于其它」同序）。
  * M1 实现状态（2026-12-15）：inproc 已接线（首次调用启用端点拉取模式）；等待为轮询等待
  * （SystemClock 判截止、1 ms 间隔）——**PARTIAL**：timeout_ms == 0 走阻塞单次，他线程 run_once(T)
- * 持锁时可等待 ≤T 才返回；timeout_ms > 0 到期若整窗未取到锁则兜底阻塞校验，同情形可超 timeout_ms；
- * 任何返回 TIMEOUT 的路径都已成功执行过门面 endpoint_recv（拉取模式必然启用）。 */
+ * 持锁时可等待 ≤T 才返回；timeout_ms > 0 到期无条件做一次阻塞终读（锁空闲时立即取锁；有消息即返回，
+ * 空才 TIMEOUT），同情形下终读可令总等待超 timeout_ms（≤ 当前轮次）；未取到消息返回 TIMEOUT 仅当
+ * 终读时队列确为空（不因锁忙假超时）；任何返回 TIMEOUT 的路径都已成功执行过门面 endpoint_recv
+ * （拉取模式必然启用）。 */
 int32_t iocomm_endpoint_recv(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                              iocomm_message* out, uint64_t timeout_ms,
                              iocomm_error* err);
@@ -1611,7 +1613,8 @@ int32_t iocomm_endpoint_recv(iocomm_runtime_t rt, iocomm_endpoint_t ep,
  * 取空后才返回 `ICOMM_ERR_DISCONNECTED`（**不是** `STALE_HANDLE`）；窗口结束、句柄终结后才变 `STALE_HANDLE`。
  * **空队列的裁决**：窗口内队列为空时**立即返回 `ICOMM_ERR_DISCONNECTED`**（不等 `timeout_ms`）——连接已确定
  * 不会再有新消息，等待没有意义。该码**粘滞**：窗口内与终结前重复调用一致返回它，不会变回 `TIMEOUT`。
- * M1 实现状态（2026-12-15）：inproc 已接线；等待口径与锁竞争 PARTIAL 同 iocomm_endpoint_recv；
+ * M1 实现状态（2026-12-15）：inproc 已接线；等待口径与锁竞争 PARTIAL 同 iocomm_endpoint_recv
+ * （到期无条件阻塞终读；TIMEOUT 仅当终读时队列为空）；
  * INVALID_STATE（to_endpoint 连接）经 C ABI 本切片不可达。 */
 int32_t iocomm_conn_recv(iocomm_runtime_t rt, iocomm_conn_t conn,
                          iocomm_message* out, uint64_t timeout_ms,

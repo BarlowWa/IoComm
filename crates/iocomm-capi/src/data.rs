@@ -11,10 +11,11 @@
 //!   句柄 `STALE_HANDLE` → `is_loop_thread → WOULD_DEADLOCK` → `TOO_LARGE` → 运行期。
 //!   `recv`：静态前置（`STALE_HANDLE`/`INVALID_STATE`）→ `is_loop_thread` → 门面读（c-abi §6.3 endpoint_recv 注释末段）。
 //! - **recv 取锁与等待**：`timeout_ms == 0` 阻塞 `with_loop` 单次（保证静态前置与端点拉取模式启用必然执行）；
-//!   `timeout_ms > 0` 用 `SystemClock` 判截止、`try_with_loop` 轮询（1 ms sleep），到期若整窗未取到锁则
-//!   兜底一次阻塞 `with_loop`。**PARTIAL**：另一线程 `run_once(T)` 持 loop-plane 锁时，`timeout_ms==0`
-//!   可等待 ≤T 才返回；`timeout_ms>0` 兜底阻塞可令总等待超 `timeout_ms`（≤ 当前轮次）。`SystemClock`
-//!   直读（不经门面可注入 `Clock`），故等待超时不可由测试假时钟推进。
+//!   `timeout_ms > 0` 用 `SystemClock` 判截止、`try_with_loop` 轮询（1 ms sleep），**到期无条件**再做一次
+//!   阻塞 `with_loop` 终读（锁空闲时立即取锁；有消息即返回，空才 `TIMEOUT`；前置错误码原样返回）。
+//!   **PARTIAL**：另一线程 `run_once(T)` 持 loop-plane 锁时，`timeout_ms==0` 可等待 ≤T 才返回；
+//!   `timeout_ms>0` 的到期终读可令总等待超 `timeout_ms`（≤ 当前轮次）。`SystemClock` 直读（不经门面可注入
+//!   `Clock`），故等待超时不可由测试假时钟推进。
 //! - **`conn_destroy`**：经 loop-plane 同步互斥（同 `endpoint_destroy` 先例）；另一线程 `run_once(T)` 期间
 //!   可等待 ≤T（**PARTIAL**，非严格「不阻塞」）。无 loop 线程检查（本切片无回调通路，`WOULD_DEADLOCK`
 //!   不可触发）。
@@ -317,13 +318,21 @@ enum RecvStep {
     Empty,
 }
 
-/// recv 等待封装：`timeout_ms == 0` 阻塞 `with_loop` 单次；`>0` `try_with_loop` 轮询 + 截止兜底阻塞。
+/// recv 等待封装：`timeout_ms == 0` 阻塞 `with_loop` 单次；`>0` `try_with_loop` 轮询 + 到期无条件阻塞终读。
 ///
 /// `attempt` 在取到 loop-plane 锁后的闭包内执行（`conn_recv_check` → `is_loop_thread` → 门面读）。
 /// 返回 `Ok(Some(Message))` 取到；`Ok(None)` 空（超时 → 调用方按 `TIMEOUT` 返回）；`Err(e)` 透传。
 ///
-/// **不变量**：返回 `Ok(None)`（→ 调用方 `TIMEOUT`）的每条路径都至少成功执行过一次 `attempt` 闭包
-/// （`timeout_ms==0` 阻塞单次 / 轮询取到锁 / 整窗锁忙后的截止兜底阻塞）。
+/// **不变量**：
+/// - 任何返回 `Ok(None)`（→ 调用方 `TIMEOUT`）的路径都至少成功执行过一次 `attempt` 闭包
+///   （`timeout_ms==0` 阻塞单次 / 轮询取到锁 / 到期阻塞终读）；
+/// - `TIMEOUT` 只在一次**取得 loop-plane 锁后**、队列检查返回空之后产生：到期终读在 `with_loop` 内
+///   无超时地取锁并执行 `attempt`，`Got` 即返回消息、`Err(e)` 原样透传——不存在「跳过检查直接报
+///   `TIMEOUT`」的路径（**不假超时**）。并发入队（发送方 `ChannelSender::try_send` 只取通道自身
+///   锁）与终读天然按到达顺序竞争：终读空只说明它执行那一刻队列为空，不排除此后（或并发 recv
+///   期间）有消息到达——这是「等待截止」的正常语义，与旧行为不限。此前「仅整窗未取到锁才兜底
+///   终读」的写法会在「曾取到锁（空）→ 之后整段锁忙 → 期间消息入队」时跳过终读而报 `TIMEOUT`
+///   （假超时丢消息），已删除。
 fn recv_wait(
     rt: u64,
     timeout_ms: u64,
@@ -347,16 +356,12 @@ fn recv_wait(
     let deadline = clock
         .now_ns()
         .saturating_add(timeout_ms.saturating_mul(1_000_000));
-    let mut any_locked = false;
     loop {
         match handle::try_with_loop(rt, |r| attempt(r)) {
-            Ok(Some(Ok(step))) => {
-                any_locked = true;
-                match step {
-                    RecvStep::Got(m) => return Ok(Some(m)),
-                    RecvStep::Empty => {}
-                }
-            }
+            Ok(Some(Ok(step))) => match step {
+                RecvStep::Got(m) => return Ok(Some(m)),
+                RecvStep::Empty => {}
+            },
             Ok(Some(Err(e))) => return Err(e),
             Ok(None) => {}           // 锁忙（闭包未执行）
             Err(e) => return Err(e), // rt 句柄失效（lookup 不经 loop-plane）
@@ -366,15 +371,12 @@ fn recv_wait(
         }
         thread::sleep(Duration::from_millis(1));
     }
-    // 到期：若整窗一次锁都未取得，兜底一次阻塞校验（保证前置与启用语义）。
-    if !any_locked {
-        return match handle::with_loop(rt, |r| attempt(r)) {
-            Ok(Ok(step)) => finish(step),
-            Ok(Err(e)) => Err(e),
-            Err(e) => Err(e),
-        };
+    // 到期：无条件一次阻塞终读（保证空 → TIMEOUT 不覆盖已入队消息；前置/拉取模式语义不被锁忙掩盖）。
+    match handle::with_loop(rt, |r| attempt(r)) {
+        Ok(Ok(step)) => finish(step),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(e),
     }
-    Ok(None)
 }
 
 /// recv 导出的共用骨架：`out==NULL` → `INVALID_ARGUMENT`；`recv_wait` 等待；取到则写入接收槽与 `*out`。

@@ -668,7 +668,8 @@ int32_t iocomm_unsubscribe(iocomm_runtime_t rt, iocomm_subscription_t sub,
  * M1 实现状态（2026-12-15）：inproc 已接线（首次调用启用该端点拉取模式；任何返回 TIMEOUT 的路径都
  *   已成功执行过门面 endpoint_recv，故首调必然启用拉取模式）；等待为轮询等待（SystemClock 判截止、
  *   1 ms 间隔），PARTIAL：timeout_ms==0 走阻塞单次——另一线程 run_once(T) 持锁时可等待 ≤T 才返回；
- *   timeout_ms>0 到期若整窗未取到锁则兜底阻塞校验，同情形可超 timeout_ms（≤ 当前轮次）。 */
+ *   timeout_ms>0 到期无条件做一次阻塞终读（锁空闲时立即取锁；有消息即返回，空才 TIMEOUT），同情形下
+ *   终读可令总等待超 timeout_ms（≤ 当前轮次）；未取到消息返回 TIMEOUT 仅当终读时队列确为空。 */
 int32_t iocomm_endpoint_recv(iocomm_runtime_t rt, iocomm_endpoint_t ep,
                              iocomm_message* out, uint64_t timeout_ms,
                              iocomm_error* err);
