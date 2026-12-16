@@ -15,14 +15,19 @@
 //!   destroy）、loop 线程 `WOULD_DEADLOCK`、跨线程阻塞 recv、对端销毁后排空再 `DISCONNECTED`）。
 //!   期望值来源：计划所引契约条文（c-abi.md §3.2.1 / §5.1c / §6.2 / §6.3）与 `iocomm_message` 冻结字段序。
 //! - **慢速用例**：[`lock_busy_preserves_error_codes_and_pull_mode`] 故意让 driver 以 `run_once(2000)`
-//!   持锁（真实时间 ~2 s，慢速测试 TPERF-001 例外：验证锁竞争边界所需）。
+//!   持锁（真实时间 ~2 s）、[`recv_deadline_final_read_does_not_report_false_timeout`]（~0.8 s）与
+//!   [`recv_deadline_final_read_returns_error_code_when_lock_stays_busy`]（~0.4 s）以 `run_for` 持锁跨过
+//!   等待截止时刻（慢速测试 TPERF-001 例外：验证锁竞争边界所需）。
+//! - **DET-002 例外清单**：[`recv_timeout_not_dragged_by_short_loop_rounds`]（观测真实等待时长上界）、
+//!   [`recv_deadline_final_read_does_not_report_false_timeout`] / [`recv_deadline_final_read_returns_error_code_when_lock_stays_busy`]
+//!   （以真实 ms 截止驱动被测 wait，并需一个确定的初始取锁窗口）——均为观测等待时限所必需的真实时钟使用。
 
 use std::ffi::{c_char, CStr};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iocomm::abi::{
     AbiError, AbiHeader, EndpointConfigC, MessageC, RuntimeConfigC, SendOptionsC, SliceC,
@@ -39,6 +44,7 @@ extern "C" {
     fn iocomm_runtime_destroy(rt: u64);
     fn iocomm_runtime_stop(rt: u64, timeout_ms: u64, err: *mut AbiError) -> i32;
     fn iocomm_runtime_run_once(rt: u64, timeout_ms: u64, err: *mut AbiError) -> i32;
+    fn iocomm_runtime_run_for(rt: u64, duration_ms: u64, err: *mut AbiError) -> i32;
     fn iocomm_runtime_wakeup(rt: u64) -> i32;
     fn iocomm_endpoint_create(
         rt: u64,
@@ -1047,6 +1053,124 @@ fn cross_thread_blocking_recv() {
     assert_eq!(msg_bytes(&m), b"hi");
     assert_eq!(m.correlation_id, 0x77);
     drop(drv);
+}
+
+// ───────────────────────── 到期终读：不得假超时丢消息 ─────────────────────────
+
+#[test]
+fn recv_deadline_final_read_does_not_report_false_timeout() {
+    // 回归（慢速用例，TPERF-001 例外：需 loop-plane 持锁跨过 recv 截止时刻，真实时间 ~0.8 s）。
+    // 场景：recv(timeout) 早期取锁成功但队列为空（「已取过锁」），随后消息入队、loop-plane 被
+    // run_once 持续持有直到 deadline 之后——到期必须做一次阻塞终读，不能因「已取过锁」跳过而报
+    // TIMEOUT（消息明明在队列里 → 假超时丢消息）。
+    let _g = lock();
+    let (rt, _rtg) = rt_create(1, 0);
+    let addr = uniq("fr");
+    let listener = ep_create(rt, &uniq("fr-listener"), Some(("inproc", &addr)));
+    let owner = ep_create(rt, &uniq("fr-owner"), None);
+    let (rc, _, err) = endpoint_recv_call(rt, listener, 0);
+    assert_code(rc, &err, ErrorCode::Timeout);
+
+    // 先完成建连与入站成员交付。
+    let drv = Driver::start(rt, 1);
+    let conn = connect_ok(rt, owner, &addr);
+    let (rc, err) = conn_send_call(rt, conn, &opts(0, 0), bytes_slice(b"warm"), 0);
+    assert_code(rc, &err, ErrorCode::Ok);
+    let (rc, _, err) = endpoint_recv_call(rt, listener, 5000);
+    assert_code(rc, &err, ErrorCode::Ok);
+    drop(drv);
+
+    // R 线程：conn_recv(300)。此时队列为空且无锁竞争 → 首次尝试即成功取锁并得空（置「已取过锁」）。
+    let started = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let (s0, d0) = (Arc::clone(&started), Arc::clone(&done));
+    let recv_thread = thread::spawn(move || {
+        s0.store(true, Ordering::SeqCst);
+        // DET-002 显式例外（观测真实等待窗口）：以真实 ms 截止驱动被测等待。
+        let (rc, m, err) = conn_recv_call(rt, conn, 300);
+        let bytes = msg_bytes(&m);
+        let corr = m.correlation_id;
+        d0.store(true, Ordering::SeqCst);
+        (rc, bytes, corr, err)
+    });
+    while !started.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    // 给 R 留出首次（空）取锁尝试的时间窗口（锁空闲，1 ms 轮询 → 远小于 20 ms）。
+    thread::sleep(Duration::from_millis(20));
+
+    // 入队回信（R 此刻在 1 ms 轮询间隙中休眠）。
+    let (rc, delivered, err) =
+        endpoint_send_call(rt, listener, &opts(0x42, 0), bytes_slice(b"late"), 0);
+    assert_code(rc, &err, ErrorCode::Ok);
+    assert_eq!(delivered, 1);
+
+    // 主线程成为 loop 线程并以 run_for(800) 连续持 loop-plane 锁（整段无间隙）跨过 R 的 300 ms 截止时刻。
+    // SAFETY: rt 存活；run_for 仅驱动 loop。
+    let rc = unsafe { iocomm_runtime_run_for(rt, 800, std::ptr::null_mut()) };
+    assert_eq!(rc, 0);
+    while !done.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    let (rc, bytes, corr, err) = recv_thread.join().unwrap();
+    assert_code(rc, &err, ErrorCode::Ok);
+    assert_eq!(bytes, b"late");
+    assert_eq!(corr, 0x42);
+}
+
+#[test]
+fn recv_deadline_final_read_returns_error_code_when_lock_stays_busy() {
+    // 同一修复的谓词「终读结果原样返回」一半：截止时终读拿到 `StaleHandle` 应立即返回该码
+    // （而不是把它压成 `TIMEOUT`）。场景：R 以 timeout 50 等待一个空队列的 conn；main 在其
+    // deadline 内销毁该 conn，并以 run_for(400) 持续持 loop-plane 锁跨过 R 的截止时刻；R 的终读
+    // 阻塞至 run_for 结束后执行 → 应得 `STALE_HANDLE`。慢速用例（~0.4 s，TPERF-001 例外）。
+    let _g = lock();
+    let (rt, _rtg) = rt_create(1, 0);
+    let addr = uniq("fe");
+    let listener = ep_create(rt, &uniq("fe-listener"), Some(("inproc", &addr)));
+    let owner = ep_create(rt, &uniq("fe-owner"), None);
+    let (rc, _, err) = endpoint_recv_call(rt, listener, 0);
+    assert_code(rc, &err, ErrorCode::Timeout);
+
+    let drv = Driver::start(rt, 1);
+    let conn = connect_ok(rt, owner, &addr);
+    let (rc, err) = conn_send_call(rt, conn, &opts(0, 0), bytes_slice(b"warm"), 0);
+    assert_code(rc, &err, ErrorCode::Ok);
+    let (rc, _, err) = endpoint_recv_call(rt, listener, 5000);
+    assert_code(rc, &err, ErrorCode::Ok);
+    drop(drv);
+
+    let started = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let (s0, d0) = (Arc::clone(&started), Arc::clone(&done));
+    let recv_thread = thread::spawn(move || {
+        s0.store(true, Ordering::SeqCst);
+        // DET-002 显式例外（观测真实等待窗口）。
+        let (rc, _m, err) = conn_recv_call(rt, conn, 50);
+        d0.store(true, Ordering::SeqCst);
+        (rc, err)
+    });
+    while !started.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    // R 首次空取锁后（1 ms 轮询窗口内）销毁 conn。
+    thread::sleep(Duration::from_millis(10));
+    let (rc, err) = conn_destroy_call(rt, conn);
+    assert_code(rc, &err, ErrorCode::Ok);
+
+    // SAFETY: rt 存活；run_for 仅驱动 loop。
+    let rc = unsafe { iocomm_runtime_run_for(rt, 400, std::ptr::null_mut()) };
+    assert_eq!(rc, 0);
+    while !done.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+    let (rc, err) = recv_thread.join().unwrap();
+    assert_eq!(
+        rc,
+        ErrorCode::StaleHandle as i32,
+        "终读应返回 STALE_HANDLE（非 TIMEOUT）"
+    );
+    assert_eq!(err.code, ErrorCode::StaleHandle as i32);
 }
 
 // 防止 `CStr` 未使用告警（err.message 检查助手）。
